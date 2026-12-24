@@ -316,51 +316,61 @@ impl MidiMessage {
 
     /// Convert to bytes for transmission
     pub fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        self.write_bytes(&mut bytes);
+        bytes
+    }
+
+    /// Append the bytes for transmission to `bytes`
+    pub fn write_bytes(&self, bytes: &mut Vec<u8>) {
         match self {
             MidiMessage::NoteOff {
                 channel,
                 key,
                 velocity,
-            } => vec![0x80 | channel, *key, *velocity],
+            } => bytes.extend([0x80 | channel, *key, *velocity]),
             MidiMessage::NoteOn {
                 channel,
                 key,
                 velocity,
-            } => vec![0x90 | channel, *key, *velocity],
+            } => bytes.extend([0x90 | channel, *key, *velocity]),
             MidiMessage::PolyPressure {
                 channel,
                 key,
                 pressure,
-            } => vec![0xA0 | channel, *key, *pressure],
+            } => bytes.extend([0xA0 | channel, *key, *pressure]),
             MidiMessage::ControlChange {
                 channel,
                 controller,
                 value,
-            } => vec![0xB0 | channel, *controller, *value],
-            MidiMessage::ProgramChange { channel, program } => vec![0xC0 | channel, *program],
-            MidiMessage::ChannelPressure { channel, pressure } => vec![0xD0 | channel, *pressure],
+            } => bytes.extend([0xB0 | channel, *controller, *value]),
+            MidiMessage::ProgramChange { channel, program } => {
+                bytes.extend([0xC0 | channel, *program])
+            }
+            MidiMessage::ChannelPressure { channel, pressure } => {
+                bytes.extend([0xD0 | channel, *pressure])
+            }
             MidiMessage::PitchBend { channel, value } => {
-                vec![0xE0 | channel, (*value & 0x7F) as u8, (*value >> 7) as u8]
+                bytes.extend([0xE0 | channel, (*value & 0x7F) as u8, (*value >> 7) as u8])
             }
             MidiMessage::SysEx(data) => {
-                let mut bytes = vec![0xF0];
+                bytes.push(0xF0);
                 bytes.extend(data);
                 bytes.push(0xF7);
-                bytes
             }
-            MidiMessage::MtcQuarterFrame(data) => vec![0xF1, *data],
+            MidiMessage::MtcQuarterFrame(data) => bytes.extend([0xF1, *data]),
             MidiMessage::SongPosition(pos) => {
-                vec![0xF2, (*pos & 0x7F) as u8, (*pos >> 7) as u8]
+                bytes.extend([0xF2, (*pos & 0x7F) as u8, (*pos >> 7) as u8])
             }
-            MidiMessage::SongSelect(song) => vec![0xF3, *song],
-            MidiMessage::TuneRequest => vec![0xF6],
-            MidiMessage::TimingClock => vec![0xF8],
-            MidiMessage::Start => vec![0xFA],
-            MidiMessage::Continue => vec![0xFB],
-            MidiMessage::Stop => vec![0xFC],
-            MidiMessage::ActiveSensing => vec![0xFE],
-            MidiMessage::SystemReset => vec![0xFF],
-            MidiMessage::Meta(meta) => meta.to_bytes(),
+            MidiMessage::SongSelect(song) => bytes.extend([0xF3, *song]),
+            MidiMessage::TuneRequest => bytes.extend([0xF6]),
+            MidiMessage::TimingClock => bytes.extend([0xF8]),
+            MidiMessage::Start => bytes.extend([0xFA]),
+            MidiMessage::Continue => bytes.extend([0xFB]),
+            MidiMessage::Stop => bytes.extend([0xFC]),
+            MidiMessage::ActiveSensing => bytes.extend([0xFE]),
+            MidiMessage::SystemReset => bytes.extend([0xFF]),
+            MidiMessage::Meta(meta) => meta.write_bytes(bytes),
         }
     }
 
@@ -372,58 +382,60 @@ impl MidiMessage {
 
         let status = data[0];
         let channel = status & 0x0F;
+        // Only called for data bytes that are there. These have 7 bits.
+        let byte = |index: usize| data[index] & 0x7F;
 
         match status & 0xF0 {
             0x80 if data.len() >= 3 => Some((
                 MidiMessage::NoteOff {
                     channel,
-                    key: data[1],
-                    velocity: data[2],
+                    key: byte(1),
+                    velocity: byte(2),
                 },
                 3,
             )),
             0x90 if data.len() >= 3 => Some((
                 MidiMessage::NoteOn {
                     channel,
-                    key: data[1],
-                    velocity: data[2],
+                    key: byte(1),
+                    velocity: byte(2),
                 },
                 3,
             )),
             0xA0 if data.len() >= 3 => Some((
                 MidiMessage::PolyPressure {
                     channel,
-                    key: data[1],
-                    pressure: data[2],
+                    key: byte(1),
+                    pressure: byte(2),
                 },
                 3,
             )),
             0xB0 if data.len() >= 3 => Some((
                 MidiMessage::ControlChange {
                     channel,
-                    controller: data[1],
-                    value: data[2],
+                    controller: byte(1),
+                    value: byte(2),
                 },
                 3,
             )),
             0xC0 if data.len() >= 2 => Some((
                 MidiMessage::ProgramChange {
                     channel,
-                    program: data[1],
+                    program: byte(1),
                 },
                 2,
             )),
             0xD0 if data.len() >= 2 => Some((
                 MidiMessage::ChannelPressure {
                     channel,
-                    pressure: data[1],
+                    pressure: byte(1),
                 },
                 2,
             )),
             0xE0 if data.len() >= 3 => Some((
                 MidiMessage::PitchBend {
                     channel,
-                    value: (data[1] as u16) | ((data[2] as u16) << 7),
+                    value: (byte(1) as u16) | ((byte(2) as u16) << 7),
                 },
                 3,
             )),
@@ -434,12 +446,12 @@ impl MidiMessage {
                         .position(|&b| b == 0xF7)
                         .map(|end| (MidiMessage::SysEx(data[1..end].to_vec()), end + 1))
                 }
-                0xF1 if data.len() >= 2 => Some((MidiMessage::MtcQuarterFrame(data[1]), 2)),
+                0xF1 if data.len() >= 2 => Some((MidiMessage::MtcQuarterFrame(byte(1)), 2)),
                 0xF2 if data.len() >= 3 => Some((
-                    MidiMessage::SongPosition((data[1] as u16) | ((data[2] as u16) << 7)),
+                    MidiMessage::SongPosition((byte(1) as u16) | ((byte(2) as u16) << 7)),
                     3,
                 )),
-                0xF3 if data.len() >= 2 => Some((MidiMessage::SongSelect(data[1]), 2)),
+                0xF3 if data.len() >= 2 => Some((MidiMessage::SongSelect(byte(1)), 2)),
                 0xF6 => Some((MidiMessage::TuneRequest, 1)),
                 0xF8 => Some((MidiMessage::TimingClock, 1)),
                 0xFA => Some((MidiMessage::Start, 1)),
@@ -461,6 +473,29 @@ impl MidiMessage {
             _ => None,
         }
     }
+}
+
+/// Append a variable-length quantity, at most the longest that there is
+pub(super) fn write_varlen(bytes: &mut Vec<u8>, value: u64) {
+    let value = value.min(0x0FFF_FFFF);
+    for shift in [21, 14, 7] {
+        if value >> shift > 0 {
+            bytes.push((value >> shift) as u8 | 0x80);
+        }
+    }
+    bytes.push((value & 0x7F) as u8);
+}
+
+/// Read a variable-length quantity. Returns its value and length.
+pub(super) fn read_varlen(data: &[u8]) -> Option<(u32, usize)> {
+    let mut value: u32 = 0;
+    for (i, &byte) in data.iter().take(4).enumerate() {
+        value = (value << 7) | (byte & 0x7F) as u32;
+        if byte & 0x80 == 0 {
+            return Some((value, i + 1));
+        }
+    }
+    None
 }
 
 /// Convert a frequency in Hz to a MIDI-style semitone number (A4 = 440Hz = 69.0).
@@ -563,9 +598,10 @@ pub enum MetaEvent {
 }
 
 impl MetaEvent {
-    /// Create a tempo meta event from BPM
+    /// Create a tempo meta event from BPM. The slowest tempo that a MIDI file
+    /// can hold is about 3.58 BPM.
     pub fn tempo_from_bpm(bpm: f64) -> Self {
-        let microseconds = (60_000_000.0 / bpm).round() as u32;
+        let microseconds = (60_000_000.0 / bpm).round().clamp(1.0, 16_777_215.0) as u32;
         MetaEvent::Tempo(microseconds)
     }
 
@@ -628,13 +664,13 @@ impl MetaEvent {
         }
     }
 
-    /// Get the actual denominator from time signature
+    /// Get the actual denominator from time signature, if it is 128 at most
     pub fn time_signature_denominator(&self) -> Option<u8> {
         if let MetaEvent::TimeSignature {
             denominator_power, ..
         } = self
         {
-            Some(1 << denominator_power)
+            1u8.checked_shl((*denominator_power).into())
         } else {
             None
         }
@@ -675,10 +711,21 @@ impl MetaEvent {
 
     /// Convert to bytes
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = vec![0xFF, self.type_byte()];
+        let mut bytes = Vec::new();
+        self.write_bytes(&mut bytes);
+        bytes
+    }
 
-        let data: Vec<u8> = match self {
-            MetaEvent::SequenceNumber(n) => vec![(*n >> 8) as u8, *n as u8],
+    /// Append the bytes of this event to `bytes`
+    pub fn write_bytes(&self, bytes: &mut Vec<u8>) {
+        bytes.extend([0xFF, self.type_byte()]);
+
+        let short;
+        let data: &[u8] = match self {
+            MetaEvent::SequenceNumber(n) => {
+                short = [(*n >> 8) as u8, *n as u8, 0, 0, 0];
+                &short[..2]
+            }
             MetaEvent::Text(s)
             | MetaEvent::Copyright(s)
             | MetaEvent::TrackName(s)
@@ -687,40 +734,58 @@ impl MetaEvent {
             | MetaEvent::Marker(s)
             | MetaEvent::CuePoint(s)
             | MetaEvent::ProgramName(s)
-            | MetaEvent::DeviceName(s) => s.as_bytes().to_vec(),
-            MetaEvent::ChannelPrefix(ch) => vec![*ch],
-            MetaEvent::MidiPort(port) => vec![*port],
-            MetaEvent::EndOfTrack => vec![],
-            MetaEvent::Tempo(us) => vec![(*us >> 16) as u8, (*us >> 8) as u8, *us as u8],
+            | MetaEvent::DeviceName(s) => s.as_bytes(),
+            MetaEvent::ChannelPrefix(ch) => {
+                short = [*ch, 0, 0, 0, 0];
+                &short[..1]
+            }
+            MetaEvent::MidiPort(port) => {
+                short = [*port, 0, 0, 0, 0];
+                &short[..1]
+            }
+            MetaEvent::EndOfTrack => &[],
+            MetaEvent::Tempo(us) => {
+                short = [(*us >> 16) as u8, (*us >> 8) as u8, *us as u8, 0, 0];
+                &short[..3]
+            }
             MetaEvent::SmpteOffset {
                 hours,
                 minutes,
                 seconds,
                 frames,
                 subframes,
-            } => vec![*hours, *minutes, *seconds, *frames, *subframes],
+            } => {
+                short = [*hours, *minutes, *seconds, *frames, *subframes];
+                &short
+            }
             MetaEvent::TimeSignature {
                 numerator,
                 denominator_power,
                 clocks_per_click,
                 notated_32nd_per_quarter,
-            } => vec![
-                *numerator,
-                *denominator_power,
-                *clocks_per_click,
-                *notated_32nd_per_quarter,
-            ],
+            } => {
+                short = [
+                    *numerator,
+                    *denominator_power,
+                    *clocks_per_click,
+                    *notated_32nd_per_quarter,
+                    0,
+                ];
+                &short[..4]
+            }
             MetaEvent::KeySignature {
                 sharps_flats,
                 minor,
-            } => vec![*sharps_flats as u8, if *minor { 1 } else { 0 }],
-            MetaEvent::SequencerSpecific(data) | MetaEvent::Unknown { data, .. } => data.clone(),
+            } => {
+                short = [*sharps_flats as u8, if *minor { 1 } else { 0 }, 0, 0, 0];
+                &short[..2]
+            }
+            MetaEvent::SequencerSpecific(data) | MetaEvent::Unknown { data, .. } => data,
         };
 
         // Write variable-length quantity for data length
-        bytes.extend(Self::encode_varlen(data.len() as u32));
+        write_varlen(bytes, data.len() as u64);
         bytes.extend(data);
-        bytes
     }
 
     /// Parse from bytes (starting after 0xFF prefix)
@@ -730,7 +795,7 @@ impl MetaEvent {
         }
 
         let type_byte = data[0];
-        let (length, varlen_size) = Self::decode_varlen(&data[1..])?;
+        let (length, varlen_size) = read_varlen(&data[1..])?;
         let data_start = 1 + varlen_size;
         let data_end = data_start + length as usize;
 
@@ -787,38 +852,6 @@ impl MetaEvent {
 
         Some((event, data_end))
     }
-
-    /// Encode a variable-length quantity
-    fn encode_varlen(mut value: u32) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        bytes.push((value & 0x7F) as u8);
-        value >>= 7;
-
-        while value > 0 {
-            bytes.push(((value & 0x7F) | 0x80) as u8);
-            value >>= 7;
-        }
-
-        bytes.reverse();
-        bytes
-    }
-
-    /// Decode a variable-length quantity
-    fn decode_varlen(data: &[u8]) -> Option<(u32, usize)> {
-        let mut value: u32 = 0;
-        let mut bytes_read = 0;
-
-        for &byte in data.iter().take(4) {
-            bytes_read += 1;
-            value = (value << 7) | (byte & 0x7F) as u32;
-
-            if byte & 0x80 == 0 {
-                return Some((value, bytes_read));
-            }
-        }
-
-        None
-    }
 }
 
 impl fmt::Display for MetaEvent {
@@ -833,7 +866,7 @@ impl fmt::Display for MetaEvent {
                 denominator_power,
                 ..
             } => {
-                let denom = 1 << denominator_power;
+                let denom = 2.0f64.powi((*denominator_power).into());
                 write!(f, "TimeSignature({}/{})", numerator, denom)
             }
             MetaEvent::KeySignature {
@@ -968,5 +1001,41 @@ mod tests {
             let (parsed, _) = MetaEvent::from_bytes(&bytes[1..]).unwrap();
             assert_eq!(parsed, event);
         }
+    }
+
+    #[test]
+    fn test_varlen() {
+        for (value, bytes) in [
+            (0, &[0x00][..]),
+            (127, &[0x7F]),
+            (128, &[0x81, 0x00]),
+            (16383, &[0xFF, 0x7F]),
+            (0x4000, &[0x81, 0x80, 0x00]),
+            (0x0FFF_FFFF, &[0xFF, 0xFF, 0xFF, 0x7F]),
+        ] {
+            let mut written = Vec::new();
+            write_varlen(&mut written, value);
+            assert_eq!(written, bytes);
+            assert_eq!(read_varlen(bytes), Some((value as u32, bytes.len())));
+        }
+        assert_eq!(read_varlen(&[0xFF; 5]), None);
+    }
+
+    #[test]
+    fn test_extreme_values() {
+        // Longer than the 24 bits for a tempo
+        assert_eq!(MetaEvent::tempo_from_bpm(2.0), MetaEvent::Tempo(0xFF_FFFF));
+
+        let signature = MetaEvent::TimeSignature {
+            numerator: 4,
+            denominator_power: 200,
+            clocks_per_click: 24,
+            notated_32nd_per_quarter: 8,
+        };
+        assert_eq!(signature.time_signature_denominator(), None);
+        assert!(!signature.to_string().is_empty());
+
+        let (message, _) = MidiMessage::from_bytes(&[0x90, 0xFF, 0x81]).unwrap();
+        assert_eq!(message, MidiMessage::note_on(0, 127, 1));
     }
 }

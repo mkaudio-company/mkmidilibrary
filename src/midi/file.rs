@@ -3,12 +3,11 @@
 //! This module provides reading and writing of Standard MIDI Files (SMF).
 
 use std::cell::RefCell;
-use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::fs;
 use std::path::Path;
 
 use super::event::{MidiEvent, NoteSortOrder};
-use super::message::{MetaEvent, MidiMessage};
+use super::message::{MetaEvent, MidiMessage, read_varlen, write_varlen};
 use super::track::MidiTrack;
 use super::{MidiError, MidiFormat};
 
@@ -48,6 +47,8 @@ pub struct MidiFile {
     /// Whether `tracks` currently holds separate tracks or a single
     /// `join_tracks`-merged track that can be restored with `split_tracks`.
     track_state: TrackState,
+    /// Names of the tracks that `join_tracks` has merged
+    joined_names: Vec<Option<String>>,
     /// Time map for tick-to-seconds conversion. Lazily rebuilt by `build_time_map`,
     /// which needs to run from `&self` accessors (e.g. `ticks_to_seconds`), hence
     /// the interior mutability.
@@ -57,13 +58,7 @@ pub struct MidiFile {
 impl MidiFile {
     /// Create a new empty MIDI file
     pub fn new() -> Self {
-        Self {
-            format: MidiFormat::MultiTrack,
-            ticks_per_quarter: 480,
-            tracks: Vec::new(),
-            track_state: TrackState::Split,
-            time_map: RefCell::new(None),
-        }
+        Self::with_format(MidiFormat::MultiTrack, 480)
     }
 
     /// Create a MIDI file with specified format and resolution
@@ -73,17 +68,14 @@ impl MidiFile {
             ticks_per_quarter,
             tracks: Vec::new(),
             track_state: TrackState::Split,
+            joined_names: Vec::new(),
             time_map: RefCell::new(None),
         }
     }
 
     /// Read a MIDI file from disk
     pub fn read(path: impl AsRef<Path>) -> Result<Self, MidiError> {
-        let file = File::open(path)?;
-        let mut reader = BufReader::new(file);
-        let mut data = Vec::new();
-        reader.read_to_end(&mut data)?;
-        Self::from_bytes(&data)
+        Self::from_bytes(&fs::read(path)?)
     }
 
     /// Parse MIDI file from bytes
@@ -121,38 +113,29 @@ impl MidiFile {
             raw_division
         };
 
-        let mut midi_file = Self {
-            format,
-            ticks_per_quarter,
-            tracks: Vec::with_capacity(num_tracks),
-            track_state: TrackState::Split,
-            time_map: RefCell::new(None),
-        };
+        if ticks_per_quarter == 0 {
+            return Err(MidiError::InvalidHeader);
+        }
+        let mut midi_file = Self::with_format(format, ticks_per_quarter);
 
         // Parse track chunks
-        let mut pos = 8 + header_len as usize;
-        while pos < data.len() && midi_file.tracks.len() < num_tracks {
-            if pos + 8 > data.len() {
-                break;
+        let mut rest = data.get(8 + header_len as usize..).unwrap_or_default();
+        while midi_file.tracks.len() < num_tracks && rest.len() >= 8 {
+            let (header, body) = rest.split_at(8);
+            let len = read_u32_be(&header[4..]) as usize;
+            if &header[..4] != b"MTrk" {
+                // Readers have to skip chunks that they don't know.
+                rest = body.get(len..).unwrap_or_default();
+                continue;
             }
+            let track = body.get(..len).ok_or(MidiError::UnexpectedEof)?;
+            rest = &body[len..];
 
-            if &data[pos..pos + 4] != b"MTrk" {
-                return Err(MidiError::InvalidTrackHeader);
-            }
-
-            let track_len = read_u32_be(&data[pos + 4..pos + 8]) as usize;
-            pos += 8;
-
-            if pos + track_len > data.len() {
-                return Err(MidiError::UnexpectedEof);
-            }
-
-            let mut track = parse_track(&data[pos..pos + track_len])?;
+            let mut track = parse_track(track)?;
             // Preserve the file's original event order as a tie-break, matching
             // upstream midifile's automatic markSequence() right after reading.
             track.mark_sequence();
             midi_file.tracks.push(track);
-            pos += track_len;
         }
 
         Ok(midi_file)
@@ -160,11 +143,7 @@ impl MidiFile {
 
     /// Write MIDI file to disk
     pub fn write(&self, path: impl AsRef<Path>) -> Result<(), MidiError> {
-        let file = File::create(path)?;
-        let mut writer = BufWriter::new(file);
-        let bytes = self.to_bytes();
-        writer.write_all(&bytes)?;
-        Ok(())
+        Ok(fs::write(path, self.to_bytes())?)
     }
 
     /// Convert to bytes
@@ -180,10 +159,12 @@ impl MidiFile {
 
         // Track chunks
         for track in &self.tracks {
-            let track_data = encode_track(track);
             data.extend(b"MTrk");
-            data.extend(&(track_data.len() as u32).to_be_bytes());
-            data.extend(track_data);
+            let start = data.len();
+            data.extend(0u32.to_be_bytes());
+            encode_track(track, &mut data);
+            let len = (data.len() - start - 4) as u32;
+            data[start..start + 4].copy_from_slice(&len.to_be_bytes());
         }
 
         data
@@ -235,6 +216,12 @@ impl MidiFile {
     /// Get number of tracks
     pub fn num_tracks(&self) -> usize {
         self.tracks.len()
+    }
+
+    /// Get a mutable specific track, or an error if there is none
+    fn track_or_error(&mut self, index: usize) -> Result<&mut MidiTrack, MidiError> {
+        self.track_mut(index)
+            .ok_or(MidiError::TrackOutOfBounds(index))
     }
 
     /// Add a new track and return a mutable reference to it
@@ -314,8 +301,9 @@ impl MidiFile {
 
         let mut joined = MidiTrack::new();
         for (track_index, track) in self.tracks.iter().enumerate() {
-            for event in track.events() {
+            for (tick, event) in track.absolute_events() {
                 let mut event = event.clone();
+                event.set_tick(tick);
                 event.set_track(track_index);
                 event.unlink_event();
                 joined.add_event(event);
@@ -324,6 +312,11 @@ impl MidiFile {
         joined.mark_sequence();
         joined.sort();
 
+        self.joined_names = self
+            .tracks
+            .iter()
+            .map(|track| track.name().map(String::from))
+            .collect();
         self.tracks = vec![joined];
         self.track_state = TrackState::Joined;
         *self.time_map.borrow_mut() = None;
@@ -342,11 +335,18 @@ impl MidiFile {
             None => return,
         };
 
-        let max_track = joined.events().iter().map(|e| e.track()).max().unwrap_or(0);
-        let mut split: Vec<MidiTrack> = (0..=max_track).map(|_| MidiTrack::new()).collect();
-        for event in joined.events() {
+        let mut split: Vec<MidiTrack> = self
+            .joined_names
+            .drain(..)
+            .map(|name| name.map_or_else(MidiTrack::new, MidiTrack::with_name))
+            .collect();
+        for (tick, event) in joined.absolute_events() {
             let track_index = event.track();
+            if track_index >= split.len() {
+                split.resize_with(track_index + 1, MidiTrack::new);
+            }
             let mut event = event.clone();
+            event.set_tick(tick);
             event.unlink_event();
             split[track_index].add_event(event);
         }
@@ -375,13 +375,16 @@ impl MidiFile {
         let mut channel_tracks: Vec<MidiTrack> = (0..16).map(|_| MidiTrack::new()).collect();
         let mut tempo_track = MidiTrack::with_name("Tempo");
 
-        for event in source.events() {
+        for (tick, event) in source.absolute_events() {
             let mut event = event.clone();
+            event.set_tick(tick);
             event.unlink_event();
-            if event.is_meta() {
-                tempo_track.add_event(event);
-            } else if let Some(ch) = event.channel() {
-                channel_tracks[ch as usize].add_event(event);
+            match event.channel() {
+                Some(channel) => channel_tracks[channel as usize & 0x0F].add_event(event),
+                // Names of the original tracks fit none of the new ones.
+                None if matches!(event.message(), MidiMessage::Meta(MetaEvent::TrackName(_))) => {}
+                // Meta events and system messages
+                None => tempo_track.add_event(event),
             }
         }
 
@@ -408,7 +411,7 @@ impl MidiFile {
 
     /// Get the total duration expressed in quarter notes.
     pub fn get_file_duration_in_quarters(&self) -> f64 {
-        self.total_ticks() as f64 / self.ticks_per_quarter as f64
+        self.total_ticks() as f64 / self.ticks_per_quarter.max(1) as f64
     }
 
     /// Whether every track currently uses absolute tick timing.
@@ -437,6 +440,7 @@ impl MidiFile {
         for track in &mut self.tracks {
             track.make_absolute_times();
         }
+        *self.time_map.borrow_mut() = None;
     }
 
     /// Convert every track to delta tick timing.
@@ -457,11 +461,7 @@ impl MidiFile {
 
     /// Reserve capacity for at least `additional` more events in a track.
     pub fn allocate_events(&mut self, track: usize, additional: usize) -> Result<(), MidiError> {
-        let track = self
-            .tracks
-            .get_mut(track)
-            .ok_or(MidiError::TrackOutOfBounds(track))?;
-        track.reserve(additional);
+        self.track_or_error(track)?.reserve(additional);
         Ok(())
     }
 
@@ -479,7 +479,7 @@ impl MidiFile {
         for track in &self.tracks {
             for event in track.events() {
                 if let Some(ch) = event.channel() {
-                    channels_used[ch as usize] = true;
+                    channels_used[ch as usize & 0x0F] = true;
                 }
             }
         }
@@ -506,33 +506,40 @@ impl MidiFile {
     }
 
     /// Rescale the file so that each tick represents exactly one
-    /// millisecond, based on the first tempo event found (or 120 BPM if
-    /// none). Existing event ticks are rescaled proportionally so absolute
-    /// timing is preserved.
+    /// millisecond. Events keep their time in seconds. As this needs a
+    /// constant tempo, the first tempo event (or 120 BPM if none) then
+    /// applies to the whole file, and all others are removed.
     pub fn set_millisecond_ticks(&mut self) {
-        let old_tpq = self.ticks_per_quarter as f64;
-        let us_per_quarter = self
-            .tracks
-            .iter()
-            .flat_map(|t| t.events())
-            .find_map(|e| match e.message() {
-                MidiMessage::Meta(MetaEvent::Tempo(us)) => Some(*us),
-                _ => None,
-            })
-            .unwrap_or(500_000) as f64;
+        self.make_absolute_ticks();
+        self.build_time_map();
+        let Some(time_map) = self.time_map.take() else {
+            return;
+        };
 
-        let new_tpq = (us_per_quarter / 1000.0).round().max(1.0);
-        let scale = new_tpq / old_tpq;
+        // The first tempo sets the resolution, if it fits.
+        let us_per_quarter = time_map.points[0].2;
+        let ticks_per_quarter = (us_per_quarter as f64 / 1000.0).round();
+        let ticks_per_quarter = ticks_per_quarter.clamp(1.0, 32767.0) as u16;
+        let tempo = MetaEvent::Tempo(ticks_per_quarter as u32 * 1000);
 
         for track in &mut self.tracks {
+            while let Some(index) = track
+                .events()
+                .iter()
+                .position(|event| matches!(event.message(), MidiMessage::Meta(MetaEvent::Tempo(_))))
+            {
+                track.remove_event(index);
+            }
             for event in track.events_mut() {
-                let new_tick = (event.tick() as f64 * scale).round() as u64;
-                event.set_tick(new_tick);
+                let milliseconds = time_map.ticks_to_seconds(event.tick()) * 1000.0;
+                event.set_tick(milliseconds.round() as u64);
             }
         }
+        if let Some(track) = self.tracks.first_mut() {
+            track.insert_event(0, MidiEvent::new(0, MidiMessage::Meta(tempo)));
+        }
 
-        self.ticks_per_quarter = new_tpq as u16;
-        *self.time_map.borrow_mut() = None;
+        self.ticks_per_quarter = ticks_per_quarter;
     }
 
     /// Get the total duration in seconds
@@ -570,19 +577,14 @@ impl MidiFile {
         // Collect all tempo events from all tracks
         let mut tempo_events: Vec<(u64, u32)> = Vec::new();
         for track in &self.tracks {
-            for event in track.events() {
+            for (tick, event) in track.absolute_events() {
                 if let MidiMessage::Meta(MetaEvent::Tempo(us)) = event.message() {
-                    tempo_events.push((event.tick(), *us));
+                    tempo_events.push((tick, *us));
                 }
             }
         }
 
         tempo_events.sort_by_key(|(tick, _)| *tick);
-
-        // Default tempo if none specified
-        if tempo_events.is_empty() {
-            tempo_events.push((0, 500_000)); // 120 BPM
-        }
 
         *self.time_map.borrow_mut() = Some(TimeMap::new(tempo_events, self.ticks_per_quarter));
     }
@@ -597,23 +599,14 @@ impl MidiFile {
         key: u8,
         velocity: u8,
     ) -> Result<(), MidiError> {
-        let track = self
-            .tracks
-            .get_mut(track)
-            .ok_or(MidiError::TrackOutOfBounds(track))?;
-        track.add_note(start_tick, duration, channel, key, velocity);
-        *self.time_map.borrow_mut() = None;
+        self.track_or_error(track)?
+            .add_note(start_tick, duration, channel, key, velocity);
         Ok(())
     }
 
     /// Add a tempo change
     pub fn add_tempo(&mut self, track: usize, tick: u64, bpm: f64) -> Result<(), MidiError> {
-        let track = self
-            .tracks
-            .get_mut(track)
-            .ok_or(MidiError::TrackOutOfBounds(track))?;
-        track.add_tempo(tick, bpm);
-        *self.time_map.borrow_mut() = None;
+        self.track_or_error(track)?.add_tempo(tick, bpm);
         Ok(())
     }
 
@@ -625,12 +618,8 @@ impl MidiFile {
         numerator: u8,
         denominator: u8,
     ) -> Result<(), MidiError> {
-        let track = self
-            .tracks
-            .get_mut(track)
-            .ok_or(MidiError::TrackOutOfBounds(track))?;
-        track.add_time_signature(tick, numerator, denominator);
-        *self.time_map.borrow_mut() = None;
+        self.track_or_error(track)?
+            .add_time_signature(tick, numerator, denominator);
         Ok(())
     }
 
@@ -642,11 +631,8 @@ impl MidiFile {
         numerator: u8,
         denominator: u8,
     ) -> Result<(), MidiError> {
-        let track = self
-            .tracks
-            .get_mut(track)
-            .ok_or(MidiError::TrackOutOfBounds(track))?;
-        track.add_compound_time_signature(tick, numerator, denominator);
+        self.track_or_error(track)?
+            .add_compound_time_signature(tick, numerator, denominator);
         Ok(())
     }
 
@@ -658,11 +644,8 @@ impl MidiFile {
         sharps: i8,
         minor: bool,
     ) -> Result<(), MidiError> {
-        let track = self
-            .tracks
-            .get_mut(track)
-            .ok_or(MidiError::TrackOutOfBounds(track))?;
-        track.add_key_signature(tick, sharps, minor);
+        self.track_or_error(track)?
+            .add_key_signature(tick, sharps, minor);
         Ok(())
     }
 
@@ -674,11 +657,8 @@ impl MidiFile {
         channel: u8,
         value: u16,
     ) -> Result<(), MidiError> {
-        let track = self
-            .tracks
-            .get_mut(track)
-            .ok_or(MidiError::TrackOutOfBounds(track))?;
-        track.add_pitch_bend(tick, channel, value);
+        self.track_or_error(track)?
+            .add_pitch_bend(tick, channel, value);
         Ok(())
     }
 
@@ -691,11 +671,8 @@ impl MidiFile {
         controller: u8,
         value: u8,
     ) -> Result<(), MidiError> {
-        let track = self
-            .tracks
-            .get_mut(track)
-            .ok_or(MidiError::TrackOutOfBounds(track))?;
-        track.add_controller(tick, channel, controller, value);
+        self.track_or_error(track)?
+            .add_controller(tick, channel, controller, value);
         Ok(())
     }
 
@@ -707,11 +684,8 @@ impl MidiFile {
         channel: u8,
         value: u8,
     ) -> Result<(), MidiError> {
-        let track = self
-            .tracks
-            .get_mut(track)
-            .ok_or(MidiError::TrackOutOfBounds(track))?;
-        track.add_sustain(tick, channel, value);
+        self.track_or_error(track)?
+            .add_sustain(tick, channel, value);
         Ok(())
     }
 
@@ -743,11 +717,8 @@ impl MidiFile {
         channel: u8,
         program: u8,
     ) -> Result<(), MidiError> {
-        let track = self
-            .tracks
-            .get_mut(track)
-            .ok_or(MidiError::TrackOutOfBounds(track))?;
-        track.add_patch_change(tick, channel, program);
+        self.track_or_error(track)?
+            .add_patch_change(tick, channel, program);
         Ok(())
     }
 
@@ -758,11 +729,7 @@ impl MidiFile {
         tick: u64,
         meta: MetaEvent,
     ) -> Result<(), MidiError> {
-        let track = self
-            .tracks
-            .get_mut(track)
-            .ok_or(MidiError::TrackOutOfBounds(track))?;
-        track.add_meta_event(tick, meta);
+        self.track_or_error(track)?.add_meta_event(tick, meta);
         Ok(())
     }
 
@@ -846,22 +813,14 @@ impl MidiFile {
         semitones: u8,
         cents: u8,
     ) -> Result<(), MidiError> {
-        let track = self
-            .tracks
-            .get_mut(track)
-            .ok_or(MidiError::TrackOutOfBounds(track))?;
-        track.add_pitch_bend_range(tick, channel, semitones, cents);
+        self.track_or_error(track)?
+            .add_pitch_bend_range(tick, channel, semitones, cents);
         Ok(())
     }
 
     /// Sort a single track with an explicit note-on/off tie-break order.
     pub fn sort_track(&mut self, index: usize, order: NoteSortOrder) -> Result<(), MidiError> {
-        let track = self
-            .tracks
-            .get_mut(index)
-            .ok_or(MidiError::TrackOutOfBounds(index))?;
-        track.sort_with_order(order);
-        *self.time_map.borrow_mut() = None;
+        self.track_or_error(index)?.sort_with_order(order);
         Ok(())
     }
 
@@ -890,32 +849,12 @@ impl MidiFile {
     /// Update seconds for all events based on tempo map
     pub fn update_seconds(&mut self) {
         self.build_time_map();
-
-        // Collect ticks first to avoid borrow conflict
-        let ticks_per_track: Vec<Vec<u64>> = self
-            .tracks
-            .iter()
-            .map(|track| track.events().iter().map(|e| e.tick()).collect())
-            .collect();
-
-        // Calculate seconds for each tick
-        let time_map_ref = self.time_map.borrow();
-        let time_map = time_map_ref.as_ref().unwrap();
-        let seconds_per_track: Vec<Vec<f64>> = ticks_per_track
-            .iter()
-            .map(|ticks| {
-                ticks
-                    .iter()
-                    .map(|&t| time_map.ticks_to_seconds(t))
-                    .collect()
-            })
-            .collect();
-        drop(time_map_ref);
-
-        for (track_idx, track) in self.tracks.iter_mut().enumerate() {
-            for (event_idx, event) in track.events_mut().iter_mut().enumerate() {
-                event.set_seconds(seconds_per_track[track_idx][event_idx]);
-            }
+        let time_map = self.time_map.borrow();
+        let Some(time_map) = time_map.as_ref() else {
+            return;
+        };
+        for track in &mut self.tracks {
+            track.update_seconds(|tick| time_map.ticks_to_seconds(tick));
         }
     }
 }
@@ -935,79 +874,43 @@ struct TimeMap {
 }
 
 impl TimeMap {
+    /// Creates a map from tempo events (tick, microseconds per quarter) in
+    /// order of their ticks.
     fn new(tempo_events: Vec<(u64, u32)>, ticks_per_quarter: u16) -> Self {
-        let mut points = Vec::new();
-        let mut current_seconds = 0.0;
-        let mut prev_tick: u64 = 0;
-        let mut prev_tempo: u32 = 500_000; // Default 120 BPM
-
+        let mut map = Self {
+            // Default 120 BPM until the first event
+            points: vec![(0, 0.0, 500_000)],
+            ticks_per_quarter: ticks_per_quarter.max(1),
+        };
         for (tick, tempo) in tempo_events {
-            // Calculate time elapsed since last tempo change
-            let tick_delta = tick - prev_tick;
-            let seconds_per_tick = prev_tempo as f64 / 1_000_000.0 / ticks_per_quarter as f64;
-            current_seconds += tick_delta as f64 * seconds_per_tick;
-
-            points.push((tick, current_seconds, tempo));
-            prev_tick = tick;
-            prev_tempo = tempo;
+            let seconds = map.ticks_to_seconds(tick);
+            if map.points.last().is_some_and(|point| point.0 == tick) {
+                map.points.pop();
+            }
+            map.points.push((tick, seconds, tempo.max(1)));
         }
+        map
+    }
 
-        Self {
-            points,
-            ticks_per_quarter,
-        }
+    /// Get the start tick, start time, and seconds per tick of a tempo region
+    fn region(&self, index: usize) -> (u64, f64, f64) {
+        let (tick, seconds, tempo) = self.points[index];
+        let seconds_per_tick = tempo as f64 / 1_000_000.0 / self.ticks_per_quarter as f64;
+        (tick, seconds, seconds_per_tick)
     }
 
     fn ticks_to_seconds(&self, ticks: u64) -> f64 {
-        if self.points.is_empty() {
-            // Default 120 BPM
-            let seconds_per_tick = 0.5 / self.ticks_per_quarter as f64;
-            return ticks as f64 * seconds_per_tick;
-        }
-
-        // Find the tempo region
-        let mut base_tick: u64 = 0;
-        let mut base_seconds = 0.0;
-        let mut tempo: u32 = 500_000;
-
-        for &(point_tick, point_seconds, point_tempo) in &self.points {
-            if point_tick > ticks {
-                break;
-            }
-            base_tick = point_tick;
-            base_seconds = point_seconds;
-            tempo = point_tempo;
-        }
-
-        let tick_delta = ticks - base_tick;
-        let seconds_per_tick = tempo as f64 / 1_000_000.0 / self.ticks_per_quarter as f64;
-        base_seconds + tick_delta as f64 * seconds_per_tick
+        // The first point is at tick 0, so there is one before any tick.
+        let index = self.points.partition_point(|point| point.0 <= ticks) - 1;
+        let (start, seconds, seconds_per_tick) = self.region(index);
+        seconds + (ticks - start) as f64 * seconds_per_tick
     }
 
     fn seconds_to_ticks(&self, seconds: f64) -> u64 {
-        if self.points.is_empty() {
-            // Default 120 BPM
-            let ticks_per_second = self.ticks_per_quarter as f64 * 2.0;
-            return (seconds * ticks_per_second) as u64;
-        }
-
-        // Find the tempo region
-        let mut base_tick: u64 = 0;
-        let mut base_seconds = 0.0;
-        let mut tempo: u32 = 500_000;
-
-        for &(point_tick, point_seconds, point_tempo) in &self.points {
-            if point_seconds > seconds {
-                break;
-            }
-            base_tick = point_tick;
-            base_seconds = point_seconds;
-            tempo = point_tempo;
-        }
-
-        let seconds_delta = seconds - base_seconds;
-        let ticks_per_second = self.ticks_per_quarter as f64 * 1_000_000.0 / tempo as f64;
-        base_tick + (seconds_delta * ticks_per_second) as u64
+        let index = self.points.partition_point(|point| point.1 <= seconds);
+        let (start, start_seconds, seconds_per_tick) = self.region(index.saturating_sub(1));
+        // Negative times become tick 0.
+        start.saturating_add(((seconds - start_seconds) / seconds_per_tick).round() as u64)
     }
 }
 
@@ -1021,208 +924,136 @@ fn read_u32_be(data: &[u8]) -> u32 {
     ((data[0] as u32) << 24) | ((data[1] as u32) << 16) | ((data[2] as u32) << 8) | data[3] as u32
 }
 
-fn read_varlen(data: &[u8]) -> Option<(u32, usize)> {
-    let mut value: u32 = 0;
-    let mut bytes_read = 0;
-
-    for &byte in data.iter().take(4) {
-        bytes_read += 1;
-        value = (value << 7) | (byte & 0x7F) as u32;
-
-        if byte & 0x80 == 0 {
-            return Some((value, bytes_read));
-        }
-    }
-
-    None
-}
-
-fn write_varlen(value: u32) -> Vec<u8> {
-    if value == 0 {
-        return vec![0];
-    }
-
-    let mut bytes = Vec::new();
-    let mut v = value;
-
-    bytes.push((v & 0x7F) as u8);
-    v >>= 7;
-
-    while v > 0 {
-        bytes.push(((v & 0x7F) | 0x80) as u8);
-        v >>= 7;
-    }
-
-    bytes.reverse();
-    bytes
-}
-
 fn parse_track(data: &[u8]) -> Result<MidiTrack, MidiError> {
     let mut track = MidiTrack::new();
-    let mut pos = 0;
+    let mut rest = data;
     let mut running_status: Option<u8> = None;
-    let mut current_tick: u64 = 0;
+    let mut tick: u64 = 0;
+    // System exclusive message of which more parts follow, and its tick
+    let mut open_sysex: Option<(u64, Vec<u8>)> = None;
 
-    while pos < data.len() {
+    while !rest.is_empty() {
         // Read delta time
-        let (delta, delta_len) = read_varlen(&data[pos..]).ok_or(MidiError::InvalidVarLen)?;
-        pos += delta_len;
-        current_tick += delta as u64;
-
-        if pos >= data.len() {
+        let (delta, len) = read_varlen(rest).ok_or(MidiError::InvalidVarLen)?;
+        rest = &rest[len..];
+        tick += delta as u64;
+        let Some(&status) = rest.first() else {
             break;
-        }
-
-        let status = data[pos];
-
-        // Check for meta event
-        if status == 0xFF {
-            pos += 1;
-            if pos >= data.len() {
-                return Err(MidiError::UnexpectedEof);
-            }
-
-            let (meta, meta_len) =
-                MetaEvent::from_bytes(&data[pos..]).ok_or(MidiError::UnexpectedEof)?;
-            pos += meta_len;
-
-            let event = MidiEvent::new(current_tick, MidiMessage::Meta(meta));
-            track.add_event(event);
-            running_status = None;
-            continue;
-        }
-
-        // Check for SysEx
-        if status == 0xF0 || status == 0xF7 {
-            pos += 1;
-            let (length, len_bytes) = read_varlen(&data[pos..]).ok_or(MidiError::InvalidVarLen)?;
-            pos += len_bytes;
-
-            let sysex_data = data[pos..pos + length as usize].to_vec();
-            pos += length as usize;
-
-            let event = MidiEvent::new(current_tick, MidiMessage::SysEx(sysex_data));
-            track.add_event(event);
-            running_status = None;
-            continue;
-        }
-
-        // Channel message
-        let (actual_status, data_start) = if status & 0x80 != 0 {
-            running_status = Some(status);
-            pos += 1;
-            (status, pos)
-        } else {
-            // Use running status
-            let rs = running_status.ok_or(MidiError::InvalidRunningStatus)?;
-            (rs, pos)
         };
 
-        let channel = actual_status & 0x0F;
-        let message = match actual_status & 0xF0 {
-            0x80 => {
-                if data_start + 2 > data.len() {
-                    return Err(MidiError::UnexpectedEof);
+        match status {
+            0xFF => {
+                let (meta, len) =
+                    MetaEvent::from_bytes(&rest[1..]).ok_or(MidiError::UnexpectedEof)?;
+                rest = &rest[1 + len..];
+                running_status = None;
+                if let MetaEvent::TrackName(name) = &meta
+                    && track.name().is_none()
+                {
+                    track.set_name(name);
                 }
-                pos = data_start + 2;
-                MidiMessage::NoteOff {
-                    channel,
-                    key: data[data_start],
-                    velocity: data[data_start + 1],
-                }
+                track.add_event(MidiEvent::new(tick, MidiMessage::Meta(meta)));
             }
-            0x90 => {
-                if data_start + 2 > data.len() {
-                    return Err(MidiError::UnexpectedEof);
-                }
-                pos = data_start + 2;
-                MidiMessage::NoteOn {
-                    channel,
-                    key: data[data_start],
-                    velocity: data[data_start + 1],
-                }
-            }
-            0xA0 => {
-                if data_start + 2 > data.len() {
-                    return Err(MidiError::UnexpectedEof);
-                }
-                pos = data_start + 2;
-                MidiMessage::PolyPressure {
-                    channel,
-                    key: data[data_start],
-                    pressure: data[data_start + 1],
-                }
-            }
-            0xB0 => {
-                if data_start + 2 > data.len() {
-                    return Err(MidiError::UnexpectedEof);
-                }
-                pos = data_start + 2;
-                MidiMessage::ControlChange {
-                    channel,
-                    controller: data[data_start],
-                    value: data[data_start + 1],
-                }
-            }
-            0xC0 => {
-                if data_start + 1 > data.len() {
-                    return Err(MidiError::UnexpectedEof);
-                }
-                pos = data_start + 1;
-                MidiMessage::ProgramChange {
-                    channel,
-                    program: data[data_start],
-                }
-            }
-            0xD0 => {
-                if data_start + 1 > data.len() {
-                    return Err(MidiError::UnexpectedEof);
-                }
-                pos = data_start + 1;
-                MidiMessage::ChannelPressure {
-                    channel,
-                    pressure: data[data_start],
-                }
-            }
-            0xE0 => {
-                if data_start + 2 > data.len() {
-                    return Err(MidiError::UnexpectedEof);
-                }
-                pos = data_start + 2;
-                MidiMessage::PitchBend {
-                    channel,
-                    value: (data[data_start] as u16) | ((data[data_start + 1] as u16) << 7),
-                }
-            }
-            _ => return Err(MidiError::InvalidStatus(actual_status)),
-        };
+            0xF0 | 0xF7 => {
+                let (size, len) = read_varlen(&rest[1..]).ok_or(MidiError::InvalidVarLen)?;
+                rest = &rest[1 + len..];
+                let part = rest.get(..size as usize).ok_or(MidiError::UnexpectedEof)?;
+                rest = &rest[part.len()..];
+                running_status = None;
 
-        let event = MidiEvent::new(current_tick, message);
-        track.add_event(event);
+                let (start, mut sysex) = match open_sysex.take() {
+                    Some(sysex) if status == 0xF7 => sysex,
+                    _ if status == 0xF0 => (tick, Vec::new()),
+                    _ => {
+                        // Any bytes to send, such as a system message
+                        if let Some((message, _)) = MidiMessage::from_bytes(part)
+                            && !message.is_meta()
+                        {
+                            track.add_event(MidiEvent::new(tick, message));
+                        }
+                        continue;
+                    }
+                };
+                sysex.extend(part);
+                if sysex.last() == Some(&0xF7) {
+                    sysex.pop();
+                    track.add_event(MidiEvent::new(start, MidiMessage::SysEx(sysex)));
+                } else {
+                    open_sysex = Some((start, sysex));
+                }
+            }
+            0xF1.. => return Err(MidiError::InvalidStatus(status)),
+            _ => {
+                let status = if status & 0x80 != 0 {
+                    rest = &rest[1..];
+                    status
+                } else {
+                    running_status.ok_or(MidiError::InvalidRunningStatus)?
+                };
+                running_status = Some(status);
+
+                let mut message = [status, 0, 0];
+                let len = rest.len().min(2);
+                message[1..=len].copy_from_slice(&rest[..len]);
+                let (message, len) =
+                    MidiMessage::from_bytes(&message[..=len]).ok_or(MidiError::UnexpectedEof)?;
+                rest = &rest[len - 1..];
+                track.add_event(MidiEvent::new(tick, message));
+            }
+        }
     }
 
+    // Some files leave out the end of the last message.
+    if let Some((start, sysex)) = open_sysex {
+        track.add_event(MidiEvent::new(start, MidiMessage::SysEx(sysex)));
+    }
     Ok(track)
 }
 
-fn encode_track(track: &MidiTrack) -> Vec<u8> {
-    let mut data = Vec::new();
-    let mut prev_tick: u64 = 0;
-
-    // Clone and sort if needed
-    let mut events: Vec<MidiEvent> = track.events().to_vec();
-    events.sort();
-
-    for event in &events {
-        // Write delta time
-        let delta = event.tick().saturating_sub(prev_tick);
-        data.extend(write_varlen(delta as u32));
-        prev_tick = event.tick();
-
-        // Write message
-        data.extend(event.message().to_bytes());
+/// Append the events of a track, as they are in a file, to `data`
+fn encode_track(track: &MidiTrack, data: &mut Vec<u8>) {
+    let mut events: Vec<(u64, &MidiEvent)> = track.absolute_events().collect();
+    // Events with delta times are in order already.
+    if track.is_absolute_time() {
+        events.sort_by_key(|&(_, event)| event);
     }
 
-    data
+    let has_name = events
+        .iter()
+        .any(|(_, event)| matches!(event.message(), MidiMessage::Meta(MetaEvent::TrackName(_))));
+    if let Some(name) = track.name().filter(|_| !has_name) {
+        data.push(0);
+        MetaEvent::TrackName(name.to_string()).write_bytes(data);
+    }
+
+    let mut previous: u64 = 0;
+    for (tick, event) in events {
+        write_varlen(data, tick - previous);
+        previous = tick;
+
+        match event.message() {
+            MidiMessage::SysEx(sysex) => {
+                data.push(0xF0);
+                write_varlen(data, sysex.len() as u64 + 1);
+                data.extend(sysex);
+                data.push(0xF7);
+            }
+            message if message.is_meta() || message.channel().is_some() => {
+                message.write_bytes(data);
+            }
+            message => {
+                // Files have no other system messages, except as raw bytes.
+                let bytes = message.to_bytes();
+                data.push(0xF7);
+                write_varlen(data, bytes.len() as u64);
+                data.extend(bytes);
+            }
+        }
+    }
+
+    // A track ends with this event, and has no other one.
+    write_varlen(data, track.last_tick() - previous);
+    MetaEvent::EndOfTrack.write_bytes(data);
 }
 
 #[cfg(test)]
@@ -1458,20 +1289,6 @@ mod tests {
     }
 
     #[test]
-    fn test_varlen() {
-        // Test encoding
-        assert_eq!(write_varlen(0), vec![0x00]);
-        assert_eq!(write_varlen(127), vec![0x7F]);
-        assert_eq!(write_varlen(128), vec![0x81, 0x00]);
-        assert_eq!(write_varlen(16383), vec![0xFF, 0x7F]);
-
-        // Test decoding
-        assert_eq!(read_varlen(&[0x00]), Some((0, 1)));
-        assert_eq!(read_varlen(&[0x7F]), Some((127, 1)));
-        assert_eq!(read_varlen(&[0x81, 0x00]), Some((128, 2)));
-    }
-
-    #[test]
     fn test_time_conversion() {
         let mut file = MidiFile::new();
         file.set_ticks_per_quarter(480);
@@ -1518,5 +1335,167 @@ mod tests {
             (seconds_at_960 - 1.5).abs() < 0.001,
             "expected ~1.5s at tick 960, got {seconds_at_960}"
         );
+    }
+
+    /// Returns a file with one track with the given data.
+    fn file_with_track(track: &[u8]) -> Vec<u8> {
+        let mut data = b"MThd\0\0\0\x06\0\0\0\x01\x01\xE0MTrk".to_vec();
+        data.extend((track.len() as u32).to_be_bytes());
+        data.extend(track);
+        data
+    }
+
+    fn messages(file: &MidiFile) -> Vec<(u64, MidiMessage)> {
+        let events = file.tracks()[0].events().iter();
+        events.map(|e| (e.tick(), e.message().clone())).collect()
+    }
+
+    fn end_of_track(tick: u64) -> (u64, MidiMessage) {
+        (tick, MidiMessage::Meta(MetaEvent::EndOfTrack))
+    }
+
+    #[test]
+    fn test_sysex_and_system_messages_roundtrip() {
+        let mut file = MidiFile::new();
+        let track = file.add_track();
+        let sysex = MidiMessage::SysEx(vec![1, 2, 3]);
+        track.add_event(MidiEvent::new(10, sysex.clone()));
+        track.add_event(MidiEvent::new(20, MidiMessage::TimingClock));
+        track.add_event(MidiEvent::new(30, MidiMessage::SongPosition(300)));
+
+        let bytes = file.to_bytes();
+        assert_eq!(bytes[22..30], [10, 0xF0, 4, 1, 2, 3, 0xF7, 10]);
+        assert_eq!(
+            messages(&MidiFile::from_bytes(&bytes).unwrap()),
+            [
+                (10, sysex),
+                (20, MidiMessage::TimingClock),
+                (30, MidiMessage::SongPosition(300)),
+                end_of_track(30)
+            ]
+        );
+    }
+
+    #[test]
+    fn test_sysex_in_several_parts() {
+        let file = file_with_track(&[5, 0xF0, 2, 1, 2, 9, 0xF7, 1, 3, 9, 0xF7, 2, 4, 0xF7]);
+        assert_eq!(
+            messages(&MidiFile::from_bytes(&file).unwrap()),
+            [(5, MidiMessage::SysEx(vec![1, 2, 3, 4]))]
+        );
+    }
+
+    #[test]
+    fn test_malformed_files_do_not_panic() {
+        for track in [
+            &[0, 0xF0, 50, 1][..],
+            &[0, 0xF0],
+            &[0, 0xF0, 0xFF, 0xFF, 0xFF, 0x7F],
+            &[0, 0xFF],
+            &[0, 0xFF, 1, 5, 0],
+            &[0, 0x90, 1],
+            &[0, 1, 1],
+            &[0, 0xF5],
+        ] {
+            assert!(MidiFile::from_bytes(&file_with_track(track)).is_err());
+        }
+        // No resolution
+        let mut data = file_with_track(&[]);
+        data[12..14].fill(0);
+        assert!(MidiFile::from_bytes(&data).is_err());
+        // The header claims to be longer than the file.
+        let mut data = file_with_track(&[]);
+        data[4] = 0x7F;
+        assert_eq!(MidiFile::from_bytes(&data).unwrap().num_tracks(), 0);
+
+        let mut file = MidiFile::from_bytes(&file_with_track(&[0, 0x9F, 0xFF, 1])).unwrap();
+        file.link_note_events();
+    }
+
+    #[test]
+    fn test_unknown_chunks_are_skipped() {
+        let mut data = file_with_track(&[0, 0x90, 1, 1]);
+        data.splice(14..14, *b"XFIH\0\0\0\x01a");
+        assert_eq!(MidiFile::from_bytes(&data).unwrap().tracks()[0].len(), 1);
+    }
+
+    #[test]
+    fn test_writing_does_not_depend_on_tick_state() {
+        let mut file = MidiFile::new();
+        let track = file.add_track();
+        track.add_tempo(0, 60.0);
+        track.add_note(100, 100, 0, 60, 100);
+        track.add_note(300, 100, 0, 61, 100);
+        let (bytes, seconds) = (file.to_bytes(), file.total_seconds());
+        file.make_delta_ticks();
+        assert_eq!(file.to_bytes(), bytes);
+        assert_eq!(file.total_seconds(), seconds);
+        file.update_seconds();
+        let last = file.tracks()[0].events().last().unwrap();
+        assert_eq!(last.seconds(), Some(seconds));
+    }
+
+    #[test]
+    fn test_tracks_are_written_with_name_and_one_end() {
+        let mut file = MidiFile::new();
+        let track = file.add_track();
+        track.set_name("Piano");
+        track.add_end_of_track();
+        track.add_note(0, 10, 0, 60, 100);
+        let mut parsed = MidiFile::from_bytes(&file.to_bytes()).unwrap();
+        assert_eq!(parsed.tracks()[0].name(), Some("Piano"));
+        let events = messages(&parsed);
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[3], end_of_track(10));
+
+        parsed.track_mut(0).unwrap().set_name("Organ");
+        let parsed = MidiFile::from_bytes(&parsed.to_bytes()).unwrap();
+        assert_eq!(parsed.tracks()[0].name(), Some("Organ"));
+        assert_eq!(parsed.tracks()[0].len(), 4);
+    }
+
+    #[test]
+    fn test_split_restores_names_and_empty_tracks() {
+        let mut file = MidiFile::new();
+        file.add_track().set_name("First");
+        file.add_track().add_note(0, 10, 0, 60, 100);
+        file.add_track();
+        file.join_tracks();
+        file.split_tracks();
+        assert_eq!(file.num_tracks(), 3);
+        assert_eq!(file.tracks()[0].name(), Some("First"));
+        assert_eq!(file.tracks()[1].len(), 2);
+    }
+
+    #[test]
+    fn test_split_by_channel_keeps_sysex() {
+        let mut file = MidiFile::new();
+        let sysex = MidiMessage::SysEx(vec![1]);
+        file.add_track().add_event(MidiEvent::new(0, sysex.clone()));
+        file.split_tracks_by_channel();
+        assert_eq!(messages(&file), [(0, sysex)]);
+    }
+
+    #[test]
+    fn test_set_millisecond_ticks_with_tempo_changes() {
+        let mut file = MidiFile::new();
+        let track = file.add_track();
+        track.add_tempo(0, 120.0);
+        track.add_tempo(480, 60.0);
+        track.add_note(960, 480, 0, 60, 100);
+        assert_eq!(file.total_seconds(), 2.5);
+        file.set_millisecond_ticks();
+        assert_eq!(file.total_ticks(), 2500);
+        assert!((file.total_seconds() - 2.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_tempo_events_invalidate_the_time_map() {
+        let mut file = MidiFile::new();
+        file.add_track();
+        assert_eq!(file.ticks_to_seconds(480), 0.5);
+        file.add_meta_event(0, 0, MetaEvent::Tempo(1_000_000))
+            .unwrap();
+        assert_eq!(file.ticks_to_seconds(480), 1.0);
     }
 }

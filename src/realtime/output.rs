@@ -1,10 +1,8 @@
 //! Real-time MIDI output
 
-use super::port::{Api, MidiPort};
+use super::platform;
+use super::port::{Api, MidiPort, Target};
 use super::{RtMidiError, RtMidiErrorCallback};
-
-#[cfg(target_os = "macos")]
-use super::coremidi_impl::CoreMidiOutput;
 
 /// Real-time MIDI output
 pub struct MidiOutput {
@@ -21,25 +19,9 @@ pub struct MidiOutput {
     /// non-fatal conditions (e.g. a device disconnect); `send_message`'s own
     /// failures are reported through its `Result` instead.
     error_callback: Option<RtMidiErrorCallback>,
-    /// Platform-specific data
-    #[cfg(target_os = "macos")]
-    platform: Option<PlatformOutput>,
-    #[cfg(target_os = "linux")]
-    platform: Option<PlatformOutput>,
-    #[cfg(target_os = "windows")]
-    platform: Option<PlatformOutput>,
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    platform: Option<()>,
+    /// Platform-specific data of an open port, `None` for the dummy API
+    platform: Option<platform::Output>,
 }
-
-#[cfg(target_os = "macos")]
-type PlatformOutput = CoreMidiOutput;
-
-#[cfg(target_os = "linux")]
-type PlatformOutput = super::alsa_impl::AlsaMidiOutput;
-
-#[cfg(target_os = "windows")]
-type PlatformOutput = super::winmm_impl::WinMmMidiOutput;
 
 impl MidiOutput {
     /// Create a new MIDI output
@@ -74,7 +56,10 @@ impl MidiOutput {
     /// next time a port is opened.
     pub fn set_client_name(&mut self, name: &str) -> Result<(), RtMidiError> {
         self.client_name = name.to_string();
-        self.platform_set_client_name(name)
+        match self.platform {
+            Some(ref mut platform) => platform.set_client_name(name),
+            None => Ok(()),
+        }
     }
 
     /// Rename the currently open port.
@@ -82,8 +67,11 @@ impl MidiOutput {
         if !self.port_open {
             return Err(RtMidiError::PortNotOpen);
         }
+        if let Some(ref mut platform) = self.platform {
+            platform.set_port_name(name)?;
+        }
         self.port_name = Some(name.to_string());
-        self.platform_set_port_name(name)
+        Ok(())
     }
 
     /// Register a callback for non-fatal warnings (see
@@ -102,39 +90,13 @@ impl MidiOutput {
         self.error_callback = None;
     }
 
-    #[cfg(target_os = "macos")]
-    fn platform_set_client_name(&mut self, name: &str) -> Result<(), RtMidiError> {
-        match self.platform {
-            Some(ref mut p) => p.set_client_name(name),
-            None => Ok(()),
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn platform_set_port_name(&mut self, name: &str) -> Result<(), RtMidiError> {
-        match self.platform {
-            Some(ref mut p) => p.set_port_name(name),
-            None => Err(RtMidiError::PortNotOpen),
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn platform_set_client_name(&mut self, _name: &str) -> Result<(), RtMidiError> {
-        Err(RtMidiError::DriverError(
-            "set_client_name is not implemented for this platform".to_string(),
-        ))
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn platform_set_port_name(&mut self, _name: &str) -> Result<(), RtMidiError> {
-        Err(RtMidiError::DriverError(
-            "set_port_name is not implemented for this platform".to_string(),
-        ))
-    }
-
     /// Get available output ports
     pub fn ports(&self) -> Vec<MidiPort> {
-        self.get_ports_impl()
+        match self.api {
+            Api::Dummy => vec![MidiPort::new(0, "Dummy Output", Api::Dummy)],
+            platform::API => platform::output_ports(),
+            _ => vec![],
+        }
     }
 
     /// Get the number of available ports
@@ -153,15 +115,11 @@ impl MidiOutput {
             return Err(RtMidiError::PortAlreadyOpen);
         }
 
-        let ports = self.ports();
-        if port >= ports.len() {
+        if port >= self.port_count() {
             return Err(RtMidiError::InvalidPort(port));
         }
 
-        self.open_port_impl(port, port_name)?;
-        self.port_open = true;
-        self.port_name = Some(port_name.to_string());
-        Ok(())
+        self.open(Target::Port(port), port_name)
     }
 
     /// Create a virtual output port
@@ -170,7 +128,19 @@ impl MidiOutput {
             return Err(RtMidiError::PortAlreadyOpen);
         }
 
-        self.open_virtual_port_impl(port_name)?;
+        self.open(Target::Virtual, port_name)
+    }
+
+    fn open(&mut self, target: Target, port_name: &str) -> Result<(), RtMidiError> {
+        self.platform = match self.api {
+            Api::Dummy => None,
+            platform::API => Some(platform::Output::open(
+                &self.client_name,
+                target,
+                port_name,
+            )?),
+            _ => return Err(RtMidiError::DriverError("API not available".to_string())),
+        };
         self.port_open = true;
         self.port_name = Some(port_name.to_string());
         Ok(())
@@ -178,11 +148,9 @@ impl MidiOutput {
 
     /// Close the currently open port
     pub fn close_port(&mut self) {
-        if self.port_open {
-            self.close_port_impl();
-            self.port_open = false;
-            self.port_name = None;
-        }
+        self.platform = None;
+        self.port_open = false;
+        self.port_name = None;
     }
 
     /// Check if a port is open
@@ -200,7 +168,10 @@ impl MidiOutput {
             return Err(RtMidiError::InvalidMessage);
         }
 
-        self.send_message_impl(message)
+        match self.platform {
+            Some(ref mut platform) => platform.send(message),
+            None => Ok(()),
+        }
     }
 
     /// Send a note on message
@@ -246,187 +217,6 @@ impl MidiOutput {
     /// Send all sound off on a channel
     pub fn send_all_sound_off(&mut self, channel: u8) -> Result<(), RtMidiError> {
         self.send_control_change(channel, 120, 0)
-    }
-
-    // Platform-specific implementations
-
-    fn get_ports_impl(&self) -> Vec<MidiPort> {
-        match self.api {
-            Api::Dummy => vec![MidiPort::new(0, "Dummy Output", Api::Dummy)],
-            #[cfg(target_os = "macos")]
-            Api::CoreMidi => self.get_ports_coremidi(),
-            #[cfg(target_os = "linux")]
-            Api::Alsa => self.get_ports_alsa(),
-            #[cfg(target_os = "windows")]
-            Api::WindowsMm => self.get_ports_winmm(),
-            _ => vec![],
-        }
-    }
-
-    fn open_port_impl(&mut self, _port: usize, _port_name: &str) -> Result<(), RtMidiError> {
-        match self.api {
-            Api::Dummy => Ok(()),
-            #[cfg(target_os = "macos")]
-            Api::CoreMidi => self.open_port_coremidi(_port, _port_name),
-            #[cfg(target_os = "linux")]
-            Api::Alsa => self.open_port_alsa(_port, _port_name),
-            #[cfg(target_os = "windows")]
-            Api::WindowsMm => self.open_port_winmm(_port, _port_name),
-            _ => Err(RtMidiError::DriverError("API not available".to_string())),
-        }
-    }
-
-    fn open_virtual_port_impl(&mut self, _port_name: &str) -> Result<(), RtMidiError> {
-        match self.api {
-            Api::Dummy => Ok(()),
-            #[cfg(target_os = "macos")]
-            Api::CoreMidi => self.open_virtual_port_coremidi(_port_name),
-            #[cfg(target_os = "linux")]
-            Api::Alsa => self.open_virtual_port_alsa(_port_name),
-            _ => Err(RtMidiError::VirtualPortError),
-        }
-    }
-
-    fn close_port_impl(&mut self) {
-        match self.api {
-            Api::Dummy => {}
-            #[cfg(target_os = "macos")]
-            Api::CoreMidi => self.close_port_coremidi(),
-            #[cfg(target_os = "linux")]
-            Api::Alsa => self.close_port_alsa(),
-            #[cfg(target_os = "windows")]
-            Api::WindowsMm => self.close_port_winmm(),
-            _ => {}
-        }
-    }
-
-    fn send_message_impl(&mut self, _message: &[u8]) -> Result<(), RtMidiError> {
-        match self.api {
-            Api::Dummy => Ok(()),
-            #[cfg(target_os = "macos")]
-            Api::CoreMidi => self.send_message_coremidi(_message),
-            #[cfg(target_os = "linux")]
-            Api::Alsa => self.send_message_alsa(_message),
-            #[cfg(target_os = "windows")]
-            Api::WindowsMm => self.send_message_winmm(_message),
-            _ => Err(RtMidiError::DriverError("API not available".to_string())),
-        }
-    }
-
-    // CoreMIDI implementations
-    #[cfg(target_os = "macos")]
-    fn get_ports_coremidi(&self) -> Vec<MidiPort> {
-        super::coremidi_impl::get_output_ports()
-    }
-
-    #[cfg(target_os = "macos")]
-    fn open_port_coremidi(&mut self, port: usize, name: &str) -> Result<(), RtMidiError> {
-        let mut platform = CoreMidiOutput::new(&self.client_name)?;
-        platform.open_port(port, name)?;
-        self.platform = Some(platform);
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    fn open_virtual_port_coremidi(&mut self, name: &str) -> Result<(), RtMidiError> {
-        let mut platform = CoreMidiOutput::new(&self.client_name)?;
-        platform.open_virtual_port(name)?;
-        self.platform = Some(platform);
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    fn close_port_coremidi(&mut self) {
-        if let Some(ref mut p) = self.platform {
-            p.close_port();
-        }
-        self.platform = None;
-    }
-
-    #[cfg(target_os = "macos")]
-    fn send_message_coremidi(&mut self, message: &[u8]) -> Result<(), RtMidiError> {
-        if let Some(ref mut p) = self.platform {
-            p.send_message(message)
-        } else {
-            Err(RtMidiError::PortNotOpen)
-        }
-    }
-
-    // ALSA implementations. `AlsaMidiOutput` itself is currently a stub
-    // (see its own doc comment) — real sequencer I/O needs a Linux
-    // environment to write and verify against actual hardware/drivers —
-    // but the wiring here (constructing it, storing it in `self.platform`,
-    // and reading it back on close/send) matches the CoreMIDI pattern
-    // exactly, so filling in that stub later doesn't need any dispatch
-    // changes.
-    #[cfg(target_os = "linux")]
-    fn get_ports_alsa(&self) -> Vec<MidiPort> {
-        super::alsa_impl::get_output_ports()
-    }
-
-    #[cfg(target_os = "linux")]
-    fn open_port_alsa(&mut self, port: usize, name: &str) -> Result<(), RtMidiError> {
-        let mut platform = super::alsa_impl::AlsaMidiOutput::new(&self.client_name)?;
-        platform.open_port(port, name)?;
-        self.platform = Some(platform);
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn open_virtual_port_alsa(&mut self, name: &str) -> Result<(), RtMidiError> {
-        let mut platform = super::alsa_impl::AlsaMidiOutput::new(&self.client_name)?;
-        platform.open_virtual_port(name)?;
-        self.platform = Some(platform);
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn close_port_alsa(&mut self) {
-        if let Some(ref mut p) = self.platform {
-            p.close_port();
-        }
-        self.platform = None;
-    }
-
-    #[cfg(target_os = "linux")]
-    fn send_message_alsa(&mut self, message: &[u8]) -> Result<(), RtMidiError> {
-        if let Some(ref mut p) = self.platform {
-            p.send_message(message)
-        } else {
-            Err(RtMidiError::PortNotOpen)
-        }
-    }
-
-    // Windows MM implementations — same relationship to `WinMmMidiOutput`
-    // as the ALSA ones above have to `AlsaMidiOutput`.
-    #[cfg(target_os = "windows")]
-    fn get_ports_winmm(&self) -> Vec<MidiPort> {
-        super::winmm_impl::get_output_ports()
-    }
-
-    #[cfg(target_os = "windows")]
-    fn open_port_winmm(&mut self, port: usize, name: &str) -> Result<(), RtMidiError> {
-        let mut platform = super::winmm_impl::WinMmMidiOutput::new(&self.client_name)?;
-        platform.open_port(port, name)?;
-        self.platform = Some(platform);
-        Ok(())
-    }
-
-    #[cfg(target_os = "windows")]
-    fn close_port_winmm(&mut self) {
-        if let Some(ref mut p) = self.platform {
-            p.close_port();
-        }
-        self.platform = None;
-    }
-
-    #[cfg(target_os = "windows")]
-    fn send_message_winmm(&mut self, message: &[u8]) -> Result<(), RtMidiError> {
-        if let Some(ref mut p) = self.platform {
-            p.send_message(message)
-        } else {
-            Err(RtMidiError::PortNotOpen)
-        }
     }
 }
 

@@ -1,10 +1,11 @@
 //! Real-time MIDI input
 
-use super::port::{Api, MidiPort};
-use super::{MidiCallback, MidiInputConfig, RtMidiError, RtMidiErrorCallback};
+use std::sync::Arc;
 
-#[cfg(target_os = "macos")]
-use super::coremidi_impl::CoreMidiInput;
+use super::incoming::Incoming;
+use super::platform;
+use super::port::{Api, MidiPort, Target};
+use super::{MidiInputConfig, RtMidiError};
 
 /// Timestamped MIDI message
 #[derive(Debug, Clone)]
@@ -24,37 +25,17 @@ pub struct MidiInput {
     api: Api,
     /// Configuration
     config: MidiInputConfig,
+    /// Size and number of the buffers for device data
+    buffers: (usize, usize),
     /// Whether a port is open
     port_open: bool,
     /// Port name (when open)
     port_name: Option<String>,
-    /// Callback set before a port was opened, applied once the platform
-    /// backend is constructed in `open_port`/`open_virtual_port`. Once a
-    /// port is open, the callback lives in the platform backend itself
-    /// (there is deliberately no separate copy here).
-    pending_callback: Option<MidiCallback>,
-    /// Non-fatal warning callback set before a port was opened, applied the
-    /// same way as `pending_callback`.
-    pending_error_callback: Option<RtMidiErrorCallback>,
-    /// Platform-specific data
-    #[cfg(target_os = "macos")]
-    platform: Option<PlatformInput>,
-    #[cfg(target_os = "linux")]
-    platform: Option<PlatformInput>,
-    #[cfg(target_os = "windows")]
-    platform: Option<PlatformInput>,
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    platform: Option<()>,
+    /// Callbacks and received messages, shared with the platform backend
+    incoming: Arc<Incoming>,
+    /// Platform-specific data of an open port, `None` for the dummy API
+    platform: Option<platform::Input>,
 }
-
-#[cfg(target_os = "macos")]
-type PlatformInput = CoreMidiInput;
-
-#[cfg(target_os = "linux")]
-type PlatformInput = super::alsa_impl::AlsaMidiInput;
-
-#[cfg(target_os = "windows")]
-type PlatformInput = super::winmm_impl::WinMmMidiInput;
 
 impl MidiInput {
     /// Create a new MIDI input
@@ -68,10 +49,10 @@ impl MidiInput {
             client_name: client_name.to_string(),
             api,
             config: MidiInputConfig::default(),
+            buffers: (1024, 4),
             port_open: false,
             port_name: None,
-            pending_callback: None,
-            pending_error_callback: None,
+            incoming: Arc::default(),
             platform: None,
         })
     }
@@ -86,14 +67,16 @@ impl MidiInput {
     ) -> Result<Self, RtMidiError> {
         let mut input = Self::with_api(api, client_name)?;
         input.config.queue_size = queue_size_limit;
+        input.incoming.set_config(input.config.clone());
         Ok(input)
     }
 
-    /// Set the internal buffer size used for reading device data. This is
-    /// RtMidiIn-specific and primarily relevant to WinMM's sysex handling;
-    /// it has no effect on the CoreMIDI/ALSA backends implemented here and
-    /// is reserved for a future WinMM implementation.
-    pub fn set_buffer_size(&mut self, _size: usize, _count: usize) {}
+    /// Set size and number of the buffers for system exclusive messages. This
+    /// only matters for the Windows Multimedia API, where longer messages
+    /// need several buffers, and applies to ports that are opened later.
+    pub fn set_buffer_size(&mut self, size: usize, count: usize) {
+        self.buffers = (size, count);
+    }
 
     /// Get the API being used
     pub fn api(&self) -> Api {
@@ -110,7 +93,10 @@ impl MidiInput {
     /// next time a port is opened.
     pub fn set_client_name(&mut self, name: &str) -> Result<(), RtMidiError> {
         self.client_name = name.to_string();
-        self.platform_set_client_name(name)
+        match self.platform {
+            Some(ref mut platform) => platform.set_client_name(name),
+            None => Ok(()),
+        }
     }
 
     /// Rename the currently open port.
@@ -118,38 +104,11 @@ impl MidiInput {
         if !self.port_open {
             return Err(RtMidiError::PortNotOpen);
         }
+        if let Some(ref mut platform) = self.platform {
+            platform.set_port_name(name)?;
+        }
         self.port_name = Some(name.to_string());
-        self.platform_set_port_name(name)
-    }
-
-    #[cfg(target_os = "macos")]
-    fn platform_set_client_name(&mut self, name: &str) -> Result<(), RtMidiError> {
-        match self.platform {
-            Some(ref mut p) => p.set_client_name(name),
-            None => Ok(()),
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn platform_set_port_name(&mut self, name: &str) -> Result<(), RtMidiError> {
-        match self.platform {
-            Some(ref mut p) => p.set_port_name(name),
-            None => Err(RtMidiError::PortNotOpen),
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn platform_set_client_name(&mut self, _name: &str) -> Result<(), RtMidiError> {
-        Err(RtMidiError::DriverError(
-            "set_client_name is not implemented for this platform".to_string(),
-        ))
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn platform_set_port_name(&mut self, _name: &str) -> Result<(), RtMidiError> {
-        Err(RtMidiError::DriverError(
-            "set_port_name is not implemented for this platform".to_string(),
-        ))
+        Ok(())
     }
 
     /// Get the configuration
@@ -157,14 +116,19 @@ impl MidiInput {
         &self.config
     }
 
-    /// Set the configuration (before opening a port)
+    /// Set the configuration. Applies immediately, also to an open port.
     pub fn set_config(&mut self, config: MidiInputConfig) {
         self.config = config;
+        self.incoming.set_config(self.config.clone());
     }
 
     /// Get available input ports
     pub fn ports(&self) -> Vec<MidiPort> {
-        self.get_ports_impl()
+        match self.api {
+            Api::Dummy => vec![MidiPort::new(0, "Dummy Input", Api::Dummy)],
+            platform::API => platform::input_ports(),
+            _ => vec![],
+        }
     }
 
     /// Get the number of available ports
@@ -183,15 +147,11 @@ impl MidiInput {
             return Err(RtMidiError::PortAlreadyOpen);
         }
 
-        let ports = self.ports();
-        if port >= ports.len() {
+        if port >= self.port_count() {
             return Err(RtMidiError::InvalidPort(port));
         }
 
-        self.open_port_impl(port, port_name)?;
-        self.port_open = true;
-        self.port_name = Some(port_name.to_string());
-        Ok(())
+        self.open(Target::Port(port), port_name)
     }
 
     /// Create a virtual input port
@@ -200,7 +160,21 @@ impl MidiInput {
             return Err(RtMidiError::PortAlreadyOpen);
         }
 
-        self.open_virtual_port_impl(port_name)?;
+        self.open(Target::Virtual, port_name)
+    }
+
+    fn open(&mut self, target: Target, port_name: &str) -> Result<(), RtMidiError> {
+        self.platform = match self.api {
+            Api::Dummy => None,
+            platform::API => Some(platform::Input::open(
+                &self.client_name,
+                target,
+                port_name,
+                self.incoming.receiver(),
+                self.buffers,
+            )?),
+            _ => return Err(RtMidiError::DriverError("API not available".to_string())),
+        };
         self.port_open = true;
         self.port_name = Some(port_name.to_string());
         Ok(())
@@ -208,11 +182,9 @@ impl MidiInput {
 
     /// Close the currently open port
     pub fn close_port(&mut self) {
-        if self.port_open {
-            self.close_port_impl();
-            self.port_open = false;
-            self.port_name = None;
-        }
+        self.platform = None;
+        self.port_open = false;
+        self.port_name = None;
     }
 
     /// Check if a port is open
@@ -220,46 +192,35 @@ impl MidiInput {
         self.port_open
     }
 
-    /// Set a callback for incoming messages. If a port is already open, this
-    /// reaches the platform backend immediately; otherwise it is applied as
-    /// soon as a port is opened.
+    /// Set a callback for incoming messages. It stays set until it is
+    /// cancelled, also when a port is opened or closed.
     pub fn set_callback<F>(&mut self, callback: F)
     where
         F: FnMut(f64, &[u8]) + Send + 'static,
     {
-        let boxed: MidiCallback = Box::new(callback);
-        if self.has_platform() {
-            self.platform_set_callback(boxed);
-        } else {
-            self.pending_callback = Some(boxed);
-        }
+        self.incoming.set_callback(Some(Box::new(callback)));
     }
 
     /// Cancel the callback and return to queue-based input
     pub fn cancel_callback(&mut self) {
-        self.pending_callback = None;
-        if self.has_platform() {
-            self.platform_cancel_callback();
-        }
+        self.incoming.set_callback(None);
     }
 
-    /// Get a message from the queue (non-blocking). Returns `None` if a
-    /// callback is currently registered (messages are delivered to the
-    /// callback instead) or if no port is open.
+    /// Get a message from the queue (non-blocking). Messages are not queued
+    /// while a callback is set, but delivered to the callback instead.
     pub fn get_message(&mut self) -> Option<TimestampedMessage> {
-        self.platform_get_message()
+        self.incoming
+            .pop()
             .map(|(timestamp, data)| TimestampedMessage { timestamp, data })
     }
 
-    /// Set which message types to ignore. Applies immediately to an already-open
-    /// port, and is otherwise applied when a port is opened.
+    /// Set which message types to ignore. Applies immediately, also to an
+    /// open port.
     pub fn ignore_types(&mut self, sysex: bool, timing: bool, active_sensing: bool) {
         self.config.ignore_sysex = sysex;
         self.config.ignore_timing = timing;
         self.config.ignore_active_sensing = active_sensing;
-        if self.has_platform() {
-            self.platform_ignore_types(sysex, timing, active_sensing);
-        }
+        self.incoming.set_config(self.config.clone());
     }
 
     /// Register a callback for non-fatal warnings (see
@@ -269,372 +230,12 @@ impl MidiInput {
     where
         F: FnMut(&RtMidiError) + Send + 'static,
     {
-        let boxed: RtMidiErrorCallback = Box::new(callback);
-        if self.has_platform() {
-            self.platform_set_error_callback(boxed);
-        } else {
-            self.pending_error_callback = Some(boxed);
-        }
+        self.incoming.set_error_callback(Some(Box::new(callback)));
     }
 
     /// Remove any registered error callback.
     pub fn cancel_error_callback(&mut self) {
-        self.pending_error_callback = None;
-        if self.has_platform() {
-            self.platform_cancel_error_callback();
-        }
-    }
-
-    // Platform-specific implementations
-
-    fn has_platform(&self) -> bool {
-        self.platform.is_some()
-    }
-
-    #[cfg(target_os = "macos")]
-    fn platform_set_callback(&mut self, callback: MidiCallback) {
-        if let Some(ref mut p) = self.platform {
-            p.set_callback(callback);
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn platform_cancel_callback(&mut self) {
-        if let Some(ref mut p) = self.platform {
-            p.cancel_callback();
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn platform_get_message(&mut self) -> Option<(f64, Vec<u8>)> {
-        self.platform.as_mut().and_then(|p| p.get_message())
-    }
-
-    #[cfg(target_os = "macos")]
-    fn platform_ignore_types(&mut self, sysex: bool, timing: bool, active_sensing: bool) {
-        if let Some(ref mut p) = self.platform {
-            p.ignore_types(sysex, timing, active_sensing);
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn platform_set_error_callback(&mut self, callback: RtMidiErrorCallback) {
-        if let Some(ref mut p) = self.platform {
-            p.set_error_callback(callback);
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn platform_cancel_error_callback(&mut self) {
-        if let Some(ref mut p) = self.platform {
-            p.cancel_error_callback();
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn platform_set_callback(&mut self, callback: MidiCallback) {
-        if let Some(ref mut p) = self.platform {
-            p.set_callback(callback);
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn platform_cancel_callback(&mut self) {
-        if let Some(ref mut p) = self.platform {
-            p.cancel_callback();
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn platform_get_message(&mut self) -> Option<(f64, Vec<u8>)> {
-        self.platform.as_mut().and_then(|p| p.get_message())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn platform_ignore_types(&mut self, sysex: bool, timing: bool, active_sensing: bool) {
-        if let Some(ref mut p) = self.platform {
-            p.ignore_types(sysex, timing, active_sensing);
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn platform_set_error_callback(&mut self, callback: RtMidiErrorCallback) {
-        if let Some(ref mut p) = self.platform {
-            p.set_error_callback(callback);
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn platform_cancel_error_callback(&mut self) {
-        if let Some(ref mut p) = self.platform {
-            p.cancel_error_callback();
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    fn platform_set_callback(&mut self, callback: MidiCallback) {
-        if let Some(ref mut p) = self.platform {
-            p.set_callback(callback);
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    fn platform_cancel_callback(&mut self) {
-        if let Some(ref mut p) = self.platform {
-            p.cancel_callback();
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    fn platform_get_message(&mut self) -> Option<(f64, Vec<u8>)> {
-        self.platform.as_mut().and_then(|p| p.get_message())
-    }
-
-    #[cfg(target_os = "windows")]
-    fn platform_ignore_types(&mut self, sysex: bool, timing: bool, active_sensing: bool) {
-        if let Some(ref mut p) = self.platform {
-            p.ignore_types(sysex, timing, active_sensing);
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    fn platform_set_error_callback(&mut self, callback: RtMidiErrorCallback) {
-        if let Some(ref mut p) = self.platform {
-            p.set_error_callback(callback);
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    fn platform_cancel_error_callback(&mut self) {
-        if let Some(ref mut p) = self.platform {
-            p.cancel_error_callback();
-        }
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    fn platform_set_callback(&mut self, _callback: MidiCallback) {}
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    fn platform_cancel_callback(&mut self) {}
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    fn platform_get_message(&mut self) -> Option<(f64, Vec<u8>)> {
-        None
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    fn platform_set_error_callback(&mut self, _callback: RtMidiErrorCallback) {}
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    fn platform_cancel_error_callback(&mut self) {}
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    fn platform_ignore_types(&mut self, _sysex: bool, _timing: bool, _active_sensing: bool) {}
-
-    fn get_ports_impl(&self) -> Vec<MidiPort> {
-        // Default implementation returns empty
-        // Platform-specific code would override this
-        match self.api {
-            Api::Dummy => vec![MidiPort::new(0, "Dummy Input", Api::Dummy)],
-            #[cfg(target_os = "macos")]
-            Api::CoreMidi => self.get_ports_coremidi(),
-            #[cfg(target_os = "linux")]
-            Api::Alsa => self.get_ports_alsa(),
-            #[cfg(target_os = "windows")]
-            Api::WindowsMm => self.get_ports_winmm(),
-            _ => vec![],
-        }
-    }
-
-    fn open_port_impl(&mut self, _port: usize, _port_name: &str) -> Result<(), RtMidiError> {
-        match self.api {
-            Api::Dummy => Ok(()),
-            #[cfg(target_os = "macos")]
-            Api::CoreMidi => self.open_port_coremidi(_port, _port_name),
-            #[cfg(target_os = "linux")]
-            Api::Alsa => self.open_port_alsa(_port, _port_name),
-            #[cfg(target_os = "windows")]
-            Api::WindowsMm => self.open_port_winmm(_port, _port_name),
-            _ => Err(RtMidiError::DriverError("API not available".to_string())),
-        }
-    }
-
-    fn open_virtual_port_impl(&mut self, _port_name: &str) -> Result<(), RtMidiError> {
-        match self.api {
-            Api::Dummy => Ok(()),
-            #[cfg(target_os = "macos")]
-            Api::CoreMidi => self.open_virtual_port_coremidi(_port_name),
-            #[cfg(target_os = "linux")]
-            Api::Alsa => self.open_virtual_port_alsa(_port_name),
-            _ => Err(RtMidiError::VirtualPortError),
-        }
-    }
-
-    fn close_port_impl(&mut self) {
-        match self.api {
-            Api::Dummy => {}
-            #[cfg(target_os = "macos")]
-            Api::CoreMidi => self.close_port_coremidi(),
-            #[cfg(target_os = "linux")]
-            Api::Alsa => self.close_port_alsa(),
-            #[cfg(target_os = "windows")]
-            Api::WindowsMm => self.close_port_winmm(),
-            _ => {}
-        }
-    }
-
-    // CoreMIDI implementations
-    #[cfg(target_os = "macos")]
-    fn get_ports_coremidi(&self) -> Vec<MidiPort> {
-        super::coremidi_impl::get_input_ports()
-    }
-
-    #[cfg(target_os = "macos")]
-    fn open_port_coremidi(&mut self, port: usize, name: &str) -> Result<(), RtMidiError> {
-        let mut platform = CoreMidiInput::new(&self.client_name)?;
-        platform.open_port(port, name)?;
-        self.apply_pending_state_coremidi(&mut platform);
-        self.platform = Some(platform);
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    fn open_virtual_port_coremidi(&mut self, name: &str) -> Result<(), RtMidiError> {
-        let mut platform = CoreMidiInput::new(&self.client_name)?;
-        platform.open_virtual_port(name)?;
-        self.apply_pending_state_coremidi(&mut platform);
-        self.platform = Some(platform);
-        Ok(())
-    }
-
-    /// Apply the currently configured filter settings and any callback set
-    /// before the port was opened to a freshly constructed platform backend.
-    #[cfg(target_os = "macos")]
-    fn apply_pending_state_coremidi(&mut self, platform: &mut CoreMidiInput) {
-        platform.ignore_types(
-            self.config.ignore_sysex,
-            self.config.ignore_timing,
-            self.config.ignore_active_sensing,
-        );
-        platform.set_queue_size_limit(self.config.queue_size);
-        if let Some(callback) = self.pending_callback.take() {
-            platform.set_callback(callback);
-        }
-        if let Some(callback) = self.pending_error_callback.take() {
-            platform.set_error_callback(callback);
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn close_port_coremidi(&mut self) {
-        if let Some(ref mut p) = self.platform {
-            p.close_port();
-        }
-        self.platform = None;
-    }
-
-    // ALSA implementations. `AlsaMidiInput` itself is currently a stub
-    // (see its own doc comment) — real sequencer I/O needs a Linux
-    // environment to write and verify against actual hardware/drivers —
-    // but the wiring here (constructing it, applying pending config/
-    // callbacks, storing it in `self.platform`) matches the CoreMIDI
-    // pattern exactly, so filling in that stub later doesn't need any
-    // dispatch changes.
-    #[cfg(target_os = "linux")]
-    fn get_ports_alsa(&self) -> Vec<MidiPort> {
-        super::alsa_impl::get_input_ports()
-    }
-
-    #[cfg(target_os = "linux")]
-    fn open_port_alsa(&mut self, port: usize, name: &str) -> Result<(), RtMidiError> {
-        let mut platform = super::alsa_impl::AlsaMidiInput::new(&self.client_name)?;
-        platform.open_port(port, name)?;
-        self.apply_pending_state_alsa(&mut platform);
-        self.platform = Some(platform);
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn open_virtual_port_alsa(&mut self, name: &str) -> Result<(), RtMidiError> {
-        let mut platform = super::alsa_impl::AlsaMidiInput::new(&self.client_name)?;
-        platform.open_virtual_port(name)?;
-        self.apply_pending_state_alsa(&mut platform);
-        self.platform = Some(platform);
-        Ok(())
-    }
-
-    /// Apply the currently configured filter settings and any callback set
-    /// before the port was opened to a freshly constructed platform backend.
-    #[cfg(target_os = "linux")]
-    fn apply_pending_state_alsa(&mut self, platform: &mut super::alsa_impl::AlsaMidiInput) {
-        platform.ignore_types(
-            self.config.ignore_sysex,
-            self.config.ignore_timing,
-            self.config.ignore_active_sensing,
-        );
-        platform.set_queue_size_limit(self.config.queue_size);
-        if let Some(callback) = self.pending_callback.take() {
-            platform.set_callback(callback);
-        }
-        if let Some(callback) = self.pending_error_callback.take() {
-            platform.set_error_callback(callback);
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn close_port_alsa(&mut self) {
-        if let Some(ref mut p) = self.platform {
-            p.close_port();
-        }
-        self.platform = None;
-    }
-
-    // Windows MM implementations — same relationship to `WinMmMidiInput`
-    // as the ALSA ones above have to `AlsaMidiInput`.
-    #[cfg(target_os = "windows")]
-    fn get_ports_winmm(&self) -> Vec<MidiPort> {
-        super::winmm_impl::get_input_ports()
-    }
-
-    #[cfg(target_os = "windows")]
-    fn open_port_winmm(&mut self, port: usize, name: &str) -> Result<(), RtMidiError> {
-        let mut platform = super::winmm_impl::WinMmMidiInput::new(&self.client_name)?;
-        platform.open_port(port, name)?;
-        self.apply_pending_state_winmm(&mut platform);
-        self.platform = Some(platform);
-        Ok(())
-    }
-
-    /// Apply the currently configured filter settings and any callback set
-    /// before the port was opened to a freshly constructed platform backend.
-    #[cfg(target_os = "windows")]
-    fn apply_pending_state_winmm(&mut self, platform: &mut super::winmm_impl::WinMmMidiInput) {
-        platform.ignore_types(
-            self.config.ignore_sysex,
-            self.config.ignore_timing,
-            self.config.ignore_active_sensing,
-        );
-        platform.set_queue_size_limit(self.config.queue_size);
-        if let Some(callback) = self.pending_callback.take() {
-            platform.set_callback(callback);
-        }
-        if let Some(callback) = self.pending_error_callback.take() {
-            platform.set_error_callback(callback);
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    fn close_port_winmm(&mut self) {
-        if let Some(ref mut p) = self.platform {
-            p.close_port();
-        }
-        self.platform = None;
-    }
-}
-
-impl Drop for MidiInput {
-    fn drop(&mut self) {
-        self.close_port();
+        self.incoming.set_error_callback(None);
     }
 }
 
@@ -903,5 +504,43 @@ mod tests {
         }
 
         assert_eq!(received.lock().unwrap()[0], vec![0x91, 64, 90]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_coremidi_loopback_of_long_sysex_and_joined_messages() {
+        let _guard = lock_coremidi_tests();
+        use super::super::output::MidiOutput;
+        use std::time::{Duration, Instant};
+
+        let mut input = MidiInput::new("mkmidilibrary-test-input-sysex").unwrap();
+        input.ignore_types(false, true, true);
+        let port_name = "mkmidilibrary-test-virtual-port-sysex";
+        if input.open_virtual_port(port_name).is_err() {
+            return;
+        }
+        let mut output = MidiOutput::new("mkmidilibrary-test-output-sysex").unwrap();
+        let Some(index) = output.ports().iter().position(|p| p.name() == port_name) else {
+            return;
+        };
+        if output.open_port(index, "conn").is_err() {
+            return;
+        }
+
+        let mut sysex: Vec<u8> = (0..100_000).map(|i| (i % 128) as u8).collect();
+        sysex[0] = 0xF0;
+        *sysex.last_mut().unwrap() = 0xF7;
+        output.send_message(&sysex).unwrap();
+        output.send_message(&[0x90, 60, 100, 0x80, 60, 0]).unwrap();
+
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while received.len() < 3 && Instant::now() < deadline {
+            received.extend(input.get_message().map(|message| message.data));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(received.len(), 3);
+        assert!(received[0] == sysex, "the message has changed");
+        assert_eq!(received[1..], [[0x90, 60, 100], [0x80, 60, 0]]);
     }
 }

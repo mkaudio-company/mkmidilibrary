@@ -328,6 +328,7 @@ dependencies = [
  "alsa",
  "bitflags 2.10.0",
  "coremidi",
+ "libc",
  "mkgraphic",
  "num",
  "pretty_assertions",

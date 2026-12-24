@@ -5,9 +5,11 @@ use std::any::Any;
 use mkgraphic::prelude::*;
 use mkgraphic::support::canvas::Canvas;
 
-use super::config::StaffConfig;
+use super::config::{ColorScheme, StaffConfig};
+use super::{LEDGER_EXTENSION, rgba, stroke_line};
 
 /// A graphical element representing a musical staff
+#[derive(Debug, Clone)]
 pub struct StaffElement {
     /// Staff configuration
     config: StaffConfig,
@@ -58,7 +60,7 @@ impl StaffElement {
 
     /// Draw the staff to a canvas
     pub fn draw_to_canvas(&self, canvas: &mut Canvas, colors: &(f32, f32, f32, f32)) {
-        let color = Color::new(colors.0, colors.1, colors.2, colors.3);
+        let color = rgba(colors);
         canvas.stroke_style(color);
         canvas.line_width(self.config.line_width);
 
@@ -66,10 +68,7 @@ impl StaffElement {
 
         for i in 0..self.config.lines {
             let y = top_y + (i as f32 * self.config.space);
-            canvas.begin_path();
-            canvas.move_to(Point::new(self.x, y));
-            canvas.line_to(Point::new(self.x + self.width, y));
-            canvas.stroke();
+            stroke_line(canvas, &[(self.x, y), (self.x + self.width, y)]);
         }
     }
 
@@ -82,38 +81,18 @@ impl StaffElement {
         note_width: f32,
         colors: &(f32, f32, f32, f32),
     ) {
-        let color = Color::new(colors.0, colors.1, colors.2, colors.3);
+        let color = rgba(colors);
         canvas.stroke_style(color);
         canvas.line_width(self.config.line_width);
 
-        let extension = 4.0;
-        let ledger_start = x - extension;
-        let ledger_end = x + note_width + extension;
+        let ledger_start = x - LEDGER_EXTENSION;
+        let ledger_end = x + note_width + LEDGER_EXTENSION;
 
-        // Ledger lines above staff (position > 4)
-        if position > 4 {
-            let num_ledgers = (position - 4 + 1) / 2;
-            for i in 1..=num_ledgers {
-                let ledger_pos = 4 + (i * 2);
-                let y = self.position_y(ledger_pos);
-                canvas.begin_path();
-                canvas.move_to(Point::new(ledger_start, y));
-                canvas.line_to(Point::new(ledger_end, y));
-                canvas.stroke();
-            }
-        }
-
-        // Ledger lines below staff (position < -4)
-        if position < -4 {
-            let num_ledgers = (-4 - position + 1) / 2;
-            for i in 1..=num_ledgers {
-                let ledger_pos = -4 - (i * 2);
-                let y = self.position_y(ledger_pos);
-                canvas.begin_path();
-                canvas.move_to(Point::new(ledger_start, y));
-                canvas.line_to(Point::new(ledger_end, y));
-                canvas.stroke();
-            }
+        // Every other position from the first line outside the staff
+        let edge = self.config.lines as i8 - 1;
+        for distance in (edge + 2..=position.saturating_abs()).step_by(2) {
+            let y = self.position_y(distance * position.signum());
+            stroke_line(canvas, &[(ledger_start, y), (ledger_end, y)]);
         }
     }
 }
@@ -123,9 +102,13 @@ impl Element for StaffElement {
         ViewLimits::fixed(self.width, self.config.height)
     }
 
-    fn draw(&self, _ctx: &Context) {
-        // Note: In a full implementation, we'd use ctx to access the canvas
-        // For now, this is a placeholder - actual drawing happens via draw_to_canvas
+    fn draw(&self, ctx: &Context) {
+        let mut staff = self.clone();
+        staff.set_position(ctx.bounds.left, ctx.bounds.center().y);
+        staff.draw_to_canvas(
+            &mut ctx.canvas.borrow_mut(),
+            &ColorScheme::default().staff_lines,
+        );
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -146,14 +129,11 @@ pub fn draw_bar_line(
     width: f32,
     colors: &(f32, f32, f32, f32),
 ) {
-    let color = Color::new(colors.0, colors.1, colors.2, colors.3);
+    let color = rgba(colors);
     canvas.stroke_style(color);
     canvas.line_width(width);
 
-    canvas.begin_path();
-    canvas.move_to(Point::new(x, top_y));
-    canvas.line_to(Point::new(x, bottom_y));
-    canvas.stroke();
+    stroke_line(canvas, &[(x, top_y), (x, bottom_y)]);
 }
 
 /// Draw a double bar line. `widths` is `(thin_width, thick_width, spacing)`
@@ -167,22 +147,16 @@ pub fn draw_double_bar_line(
     colors: &(f32, f32, f32, f32),
 ) {
     let (thin_width, thick_width, spacing) = widths;
-    let color = Color::new(colors.0, colors.1, colors.2, colors.3);
+    let color = rgba(colors);
 
     // Thin line
     canvas.stroke_style(color);
     canvas.line_width(thin_width);
-    canvas.begin_path();
-    canvas.move_to(Point::new(x, top_y));
-    canvas.line_to(Point::new(x, bottom_y));
-    canvas.stroke();
+    stroke_line(canvas, &[(x, top_y), (x, bottom_y)]);
 
     // Thick line
     canvas.line_width(thick_width);
-    canvas.begin_path();
-    canvas.move_to(Point::new(x + spacing, top_y));
-    canvas.line_to(Point::new(x + spacing, bottom_y));
-    canvas.stroke();
+    stroke_line(canvas, &[(x + spacing, top_y), (x + spacing, bottom_y)]);
 }
 
 #[cfg(test)]

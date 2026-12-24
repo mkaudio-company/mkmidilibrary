@@ -2,6 +2,15 @@
 
 use std::fmt;
 
+/// What a port is opened for
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Target {
+    /// A connection to the port with this index
+    Port(usize),
+    /// Connections that other programs make
+    Virtual,
+}
+
 /// Available MIDI APIs
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Api {

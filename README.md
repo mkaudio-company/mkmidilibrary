@@ -22,7 +22,7 @@ mkmidilibrary is a Rust translation and unification of three popular music libra
   whole-container `transpose`/`augmentOrDiminish`, `expandRepeats`, and more)
 - **MIDI File I/O**: Read and write Standard MIDI Files (SMF), including Format 0/1
   track join/split, tick-state conversion, and tempo-aware time mapping
-- **Real-time MIDI**: MIDI input/output on macOS (CoreMIDI); Linux/Windows backends are stubs (see below)
+- **Real-time MIDI**: MIDI input/output on macOS (CoreMIDI), Linux (ALSA) and Windows (Windows MM)
 - **Music Notation**: Clefs, key signatures, meter (including additive/summed time signatures and
   beat-hierarchy/beaming), dynamics (including Spanner-based hairpins), articulations, and
   ornament realization (trills/turns/mordents)
@@ -37,7 +37,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-mkmidilibrary = "0.2.0"
+mkmidilibrary = "0.2"
 ```
 
 ### Feature Flags
@@ -173,8 +173,8 @@ mkmidilibrary/
 | Platform | Real-time MIDI Backend |
 |----------|----------------------|
 | macOS    | CoreMIDI (fully implemented and tested) |
-| Linux    | ALSA (stub — port enumeration/open/send are no-ops; not yet implemented) |
-| Windows  | Windows MM (stub — port enumeration/open/send are no-ops; not yet implemented) |
+| Linux    | ALSA sequencer (implemented; compiled but not yet tested with devices) |
+| Windows  | Windows MM (implemented; compiled but not yet tested with devices) |
 
 ## Known Limitations / Out of Scope
 
@@ -182,9 +182,40 @@ A few upstream (music21/midifile/rtmidi) capabilities are intentionally not impl
 
 - **Binasc** (midifile's ASCII&#8596;binary MIDI text format) is not implemented.
 - **MTS tuning SysEx** (MIDI Tuning Standard bulk/single-note tuning dump builders) is not implemented.
-- **ALSA/Windows MM backends** (`realtime::alsa_impl`/`realtime::winmm_impl`) are stubs — real-time MIDI I/O is only functional on macOS today. Extending these needs a Linux/Windows environment to verify against real hardware/drivers.
 - **Forte set-class labels** (`Chord::forte_class`) only cover trichords and tetrachords (Forte 3-1..3-12, 4-1..4-Z29) — pentachords and larger return `None` rather than a hand-transcribed (and unverifiable in this environment) larger table.
 - Several analysis/notation routines (`Score::chordify`, `analysis::discrete`'s key-finding profiles, `Part::best_time_signature`, etc.) are scoped, documented subsets of their music21 namesakes — see each function's doc comment for the specific simplification.
+
+## Changelog
+
+### Unreleased
+
+**Real-time MIDI**
+- Added the ALSA (Linux) and Windows MM backends, in place of stubs.
+- Packets with several messages are split, and long SysEx messages are joined.
+- A callback stays set when a port is closed and opened again; `set_config` takes effect at once.
+- `set_buffer_size` works on Windows. The queue is cleared when a port is opened.
+
+**MIDI files**
+- A file that was read can be converted to a score: its notes were not linked, so the score was empty.
+- SysEx events are read and written with their length. Files written before had an extra `F7` in SysEx data and could not be read back correctly.
+- Damaged files give an error instead of a panic, and unknown chunks are skipped.
+- Track names are read and written, and each track gets exactly one end-of-track event.
+- Note links stay with their events when a track is sorted or changed.
+- Writing and time conversion work for delta and absolute ticks alike. `set_millisecond_ticks` keeps times with tempo changes.
+- Writing and time conversion of large files are faster.
+
+**Scores**
+- MIDI to score: quantization, voice separation, time signatures, instruments and the first tempo and key are used.
+- Score to MIDI: tied notes sound once; changes of time and key signature and the channels of instruments are written.
+- `KeySignature::as_key` gives the right tonic for church modes. `transpose_pitch_from_c` and `derive_by_degree` spell pitches correctly.
+- `get_higher_enharmonic`/`get_lower_enharmonic` no longer give a different pitch where no accidental can express it.
+- `Part::make_ties` places notes over several measures correctly.
+- Exported `Instrument`, `Placement`, `Syllabic`, `ColorScheme` and `NoteConfig`.
+
+**Rendering**
+- Scores are drawn with their clefs, key and time signatures, chords, rests and bar numbers, and notes are placed within their measures.
+- Notes are placed by their spelling, and accidentals are only drawn where needed.
+- The elements draw themselves in a mkgraphic window. Added `pitch_to_staff_position`.
 
 ## License
 

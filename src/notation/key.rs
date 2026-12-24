@@ -5,6 +5,7 @@ use std::fmt;
 use crate::core::{Accidental, Interval, Pitch, Step};
 
 use super::Scale;
+use super::scale::spell;
 
 /// Key mode (major/minor)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -167,16 +168,16 @@ impl Key {
     }
 
     /// Get the relative major/minor. Only defined (as a real transformation)
-    /// for `Major`/`Aeolian` <-> `Minor`; other modes return a clone of self.
+    /// for `Major` <-> `Minor`/`Aeolian`; other modes return a clone of self.
     /// Returns a clone of self if the tonic doesn't correspond to one of the
     /// 15 standard key signatures.
     pub fn relative(&self) -> Key {
         match self.mode {
-            KeyMode::Major | KeyMode::Aeolian => match pitch_to_sharps(&self.tonic, false) {
+            KeyMode::Major => match pitch_to_sharps(&self.tonic, false) {
                 Some(sharps) => Key::new(sharps_to_pitch(sharps, true), KeyMode::Minor),
                 None => self.clone(),
             },
-            KeyMode::Minor => match pitch_to_sharps(&self.tonic, true) {
+            KeyMode::Minor | KeyMode::Aeolian => match pitch_to_sharps(&self.tonic, true) {
                 Some(sharps) => Key::new(sharps_to_pitch(sharps, false), KeyMode::Major),
                 None => self.clone(),
             },
@@ -224,16 +225,11 @@ impl Key {
         if degree == 0 || degree > 7 {
             return None;
         }
-        let intervals = Scale::intervals_for_mode(self.mode);
-        let offset = intervals[(degree - 1) as usize];
-        let tonic_pc = (pitch_ref.pitch_class() as i32 - offset).rem_euclid(12);
-        // Pick a reasonable default spelling for the derived tonic; exact
-        // traditional spelling (matching the key signature convention)
-        // would require the same sharps/flats table as `sharps_to_pitch`,
-        // which only covers the 15 standard signatures, not arbitrary
-        // tonics reachable via this method.
-        let tonic_pitch = Pitch::from_midi(60 + tonic_pc as u8);
-        Some(Key::new(tonic_pitch, self.mode))
+        let steps = degree as i32 - 1;
+        let step = Step::from_index(pitch_ref.step().index() - steps);
+        let semitones = Scale::intervals_for_mode(self.mode)[steps as usize];
+        let pitch_class = pitch_ref.pitch_class() as i32 - semitones;
+        Some(Key::new(spell(step, pitch_class), self.mode))
     }
 }
 
@@ -401,33 +397,35 @@ impl KeySignature {
         Key::new(self.tonic(), mode)
     }
 
-    /// Build a `Key` for an explicit mode built on this key signature.
-    /// Major/minor are exact (using the same sharps table as `tonic`).
-    /// Other modes (dorian, phrygian, etc.) currently approximate using the
-    /// major tonic — full scale-degree-correct modal tonics require a scale
-    /// abstraction and are not yet implemented.
+    /// Build a `Key` for an explicit mode built on this key signature, e.g.
+    /// D dorian or A minor for no sharps and flats.
     pub fn as_key(&self, mode: KeyMode) -> Key {
-        match mode {
-            KeyMode::Major => Key::new(sharps_to_pitch(self.sharps, false), KeyMode::Major),
-            KeyMode::Minor => Key::new(sharps_to_pitch(self.sharps, true), KeyMode::Minor),
-            other => Key::new(sharps_to_pitch(self.sharps, false), other),
-        }
+        // Degree of the major scale that the mode starts on
+        let degree = match mode {
+            KeyMode::Major => 0,
+            KeyMode::Dorian => 1,
+            KeyMode::Phrygian => 2,
+            KeyMode::Lydian => 3,
+            KeyMode::Mixolydian => 4,
+            KeyMode::Minor | KeyMode::Aeolian => 5,
+            KeyMode::Locrian => 6,
+        };
+        let major = Scale::major(sharps_to_pitch(self.sharps, false));
+        Key::new(major.pitches().swap_remove(degree), mode)
     }
 
     /// Build the `Scale` for this key signature in a given mode.
     pub fn get_scale(&self, mode: KeyMode) -> Scale {
-        let key = self.as_key(mode);
-        Scale::new(key.tonic().clone(), mode)
+        Scale::new(self.as_key(mode).tonic, mode)
     }
 
     /// Transpose a pitch by the same interval that separates C from this
     /// signature's major tonic (e.g. for a 2-sharp signature, D major,
     /// transposing "C" gives "D").
     pub fn transpose_pitch_from_c(&self, pitch: &Pitch) -> Pitch {
-        let major_tonic = sharps_to_pitch(self.sharps, false);
-        let c = Pitch::from_parts(Step::C, None, None);
-        let shift = (major_tonic.pitch_class() as i32 - c.pitch_class() as i32).rem_euclid(12);
-        pitch.transpose_semitones(shift)
+        let tonic = sharps_to_pitch(self.sharps, false);
+        let semitones = tonic.step().pitch_class() as i32 + tonic.alter() as i32;
+        pitch.transpose(&Interval::new(tonic.step().index(), semitones))
     }
 }
 
@@ -585,5 +583,52 @@ mod tests {
 
         assert!(major.derive_by_degree(0, &d).is_none());
         assert!(major.derive_by_degree(8, &d).is_none());
+    }
+
+    #[test]
+    fn test_modal_keys_of_a_signature() {
+        let names = |sharps| {
+            [
+                KeyMode::Major,
+                KeyMode::Dorian,
+                KeyMode::Phrygian,
+                KeyMode::Lydian,
+                KeyMode::Mixolydian,
+                KeyMode::Aeolian,
+                KeyMode::Locrian,
+            ]
+            .map(|mode| {
+                let signature = KeySignature::new(sharps, false);
+                // All have the same notes.
+                let mut notes = signature.get_scale(mode).pitches();
+                notes.sort_by_key(|pitch| pitch.step().index());
+                let mut major = signature.get_scale(KeyMode::Major).pitches();
+                major.sort_by_key(|pitch| pitch.step().index());
+                assert_eq!(notes, major);
+                signature.as_key(mode).tonic().name()
+            })
+        };
+        assert_eq!(names(0), ["C", "D", "E", "F", "G", "A", "B"]);
+        assert_eq!(names(-3), ["Eb", "F", "G", "Ab", "Bb", "C", "D"]);
+        for sharps in -7..=7 {
+            let signature = KeySignature::new(sharps, true);
+            assert_eq!(signature.as_key(KeyMode::Minor).tonic(), &signature.tonic());
+        }
+    }
+
+    #[test]
+    fn test_spelling_of_derived_keys() {
+        let flat = |step| Pitch::from_parts(step, None, Some(Accidental::Flat));
+        let derived = Key::major(Step::C).derive_by_degree(5, &flat(Step::A));
+        assert_eq!(derived.unwrap().name(), "Db major");
+
+        let aeolian = Key::new(Pitch::from_parts(Step::A, None, None), KeyMode::Aeolian);
+        assert_eq!(aeolian.relative().name(), "C major");
+
+        let e = Pitch::from_parts(Step::E, None, None);
+        let transposed = KeySignature::new(-5, false).transpose_pitch_from_c(&e);
+        assert_eq!(transposed.name(), "F");
+        let transposed = KeySignature::new(-4, false).transpose_pitch_from_c(&flat(Step::E));
+        assert_eq!(transposed.name(), "Cb");
     }
 }

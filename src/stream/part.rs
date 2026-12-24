@@ -405,18 +405,23 @@ impl Part {
             let old_elements: Vec<(Fraction, MusicElement)> = self.measures[i].elements().to_vec();
 
             let mut kept: Vec<(Fraction, MusicElement)> = Vec::new();
-            let mut carry: Vec<(Fraction, Pitch)> = Vec::new();
+            let mut carry: Vec<(Fraction, Note)> = Vec::new();
 
             for (offset, element) in old_elements {
                 if let MusicElement::Note(note) = &element {
                     let end = offset + note.quarter_length();
-                    if end > bar_duration {
+                    if end > bar_duration && offset < bar_duration {
                         let first_len = bar_duration - offset;
                         let mut first_note = note.clone();
                         first_note.set_duration(Duration::from_quarter_length(first_len));
-                        first_note.set_tie(Some(Tie::start()));
+                        // The notes may already be part of a longer tie.
+                        let tie = note.tie().map(|tie| tie.type_);
+                        first_note.set_tie(Some(Tie::new(match tie {
+                            Some(TieType::Continue | TieType::Stop) => TieType::Continue,
+                            _ => TieType::Start,
+                        })));
                         kept.push((offset, MusicElement::Note(first_note)));
-                        carry.push((note.quarter_length() - first_len, note.pitch().clone()));
+                        carry.push((note.quarter_length() - first_len, note.clone()));
                         continue;
                     }
                 }
@@ -428,32 +433,37 @@ impl Part {
                 self.measures[i].insert(offset, element);
             }
 
-            let mut next_measure = i + 1;
-            for (remaining, pitch) in carry {
-                let mut remaining = remaining;
+            for (mut remaining, note) in carry {
+                let mut next_measure = i + 1;
                 loop {
                     if next_measure >= self.measures.len() {
                         self.ensure_measures(next_measure + 1);
                     }
                     let next_bar_duration = self.measure_duration(next_measure);
-                    if remaining <= next_bar_duration {
-                        let mut note =
-                            Note::new(pitch.clone(), Duration::from_quarter_length(remaining));
-                        note.set_tie(Some(Tie::stop()));
-                        self.measures[next_measure]
-                            .insert(Fraction::new(0, 1), MusicElement::Note(note));
-                        break;
-                    } else {
-                        let mut note = Note::new(
-                            pitch.clone(),
-                            Duration::from_quarter_length(next_bar_duration),
+                    let length = remaining.min(next_bar_duration);
+                    remaining -= length;
+                    let is_last = remaining <= Fraction::from(0);
+                    let mut part = note.clone();
+                    part.set_duration(Duration::from_quarter_length(length));
+                    if !is_last {
+                        part.set_tie(Some(Tie::new(TieType::Continue)));
+                    } else if !matches!(note.tie(), Some(tie) if tie.type_ == TieType::LetRing) {
+                        let goes_on = matches!(
+                            note.tie(),
+                            Some(tie) if matches!(tie.type_, TieType::Start | TieType::Continue)
                         );
-                        note.set_tie(Some(Tie::new(TieType::Continue)));
-                        self.measures[next_measure]
-                            .insert(Fraction::new(0, 1), MusicElement::Note(note));
-                        remaining -= next_bar_duration;
-                        next_measure += 1;
+                        let type_ = if goes_on {
+                            TieType::Continue
+                        } else {
+                            TieType::Stop
+                        };
+                        part.set_tie(Some(Tie::new(type_)));
                     }
+                    self.measures[next_measure].insert(Fraction::from(0), MusicElement::Note(part));
+                    if is_last {
+                        break;
+                    }
+                    next_measure += 1;
                 }
             }
 

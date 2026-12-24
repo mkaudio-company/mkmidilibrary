@@ -329,7 +329,7 @@ mod tests {
 
     #[test]
     fn test_event_ordering() {
-        let mut events = vec![
+        let mut events = [
             MidiEvent::note_off(100, 0, 60, 0),
             MidiEvent::note_on(100, 0, 60, 100),
             MidiEvent::note_on(0, 0, 60, 100),
@@ -349,7 +349,7 @@ mod tests {
     fn test_event_ordering_control_change_before_notes() {
         // Non-note channel messages (CC/PC/pitch-bend/pressure) sort before
         // both note-ons and note-offs at the same tick.
-        let mut events = vec![
+        let mut events = [
             MidiEvent::note_on(0, 0, 60, 100),
             MidiEvent::control_change(0, 0, 64, 127),
         ];
@@ -363,7 +363,7 @@ mod tests {
 
     #[test]
     fn test_event_ordering_end_of_track_always_last() {
-        let mut events = vec![
+        let mut events = [
             MidiEvent::new(10, MidiMessage::Meta(MetaEvent::EndOfTrack)),
             MidiEvent::new(10, MidiMessage::Meta(MetaEvent::Marker("x".into()))),
             MidiEvent::note_on(10, 0, 60, 100),
@@ -385,7 +385,7 @@ mod tests {
         note_on.set_seq(1);
         cc.set_seq(2);
 
-        let mut events = vec![cc.clone(), note_on.clone()];
+        let mut events = [cc.clone(), note_on.clone()];
         events.sort();
         assert!(events[0].is_note_on());
         assert!(matches!(

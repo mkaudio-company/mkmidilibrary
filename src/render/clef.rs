@@ -6,10 +6,11 @@ use mkgraphic::prelude::*;
 use mkgraphic::support::canvas::Canvas;
 
 use super::config::RenderConfig;
-use super::{STAFF_HEIGHT, STAFF_SPACE};
+use super::{STAFF_HEIGHT, STAFF_SPACE, fill_circle, rgba, stroke_circle, stroke_line};
 use crate::notation::{Clef, ClefSign};
 
 /// A graphical element representing a clef
+#[derive(Debug, Clone)]
 pub struct ClefElement {
     /// The clef to render
     clef: Clef,
@@ -58,7 +59,7 @@ impl ClefElement {
     /// Draw the clef to a canvas
     pub fn draw_to_canvas(&self, canvas: &mut Canvas, config: &RenderConfig) {
         let colors = &config.colors.clefs;
-        let color = Color::new(colors.0, colors.1, colors.2, colors.3);
+        let color = rgba(colors);
 
         canvas.stroke_style(color);
         canvas.fill_style(color);
@@ -80,14 +81,18 @@ impl ClefElement {
         }
     }
 
+    /// Get the Y position of the line that the clef marks
+    fn line_y(&self) -> f32 {
+        self.staff_y + (3 - self.clef.line() as i8) as f32 * STAFF_SPACE
+    }
+
     /// Draw treble (G) clef
     fn draw_treble_clef(&self, canvas: &mut Canvas) {
         let s = STAFF_SPACE * self.scale;
         let cx = self.x + s * 1.5;
 
-        // The G clef curls around the G line (line 2)
-        // Position relative to staff center
-        let _g_line_y = self.staff_y + s * 0.5; // Second line from bottom
+        // The G clef curls around the G line, a space below this
+        let y = self.line_y() - s;
 
         canvas.line_width(2.0 * self.scale);
 
@@ -96,34 +101,37 @@ impl ClefElement {
         canvas.begin_path();
 
         // Start from bottom, curl up
-        let bottom_y = self.staff_y + s * 2.5;
-        let top_y = self.staff_y - s * 3.0;
+        let bottom_y = y + s * 2.5;
+        let top_y = y - s * 3.0;
 
         canvas.move_to(Point::new(cx, bottom_y));
 
         // Main body curve going up
-        canvas.line_to(Point::new(cx - s * 0.8, self.staff_y + s * 1.5));
-        canvas.line_to(Point::new(cx - s * 0.5, self.staff_y + s * 0.5));
-        canvas.line_to(Point::new(cx + s * 0.3, self.staff_y));
-        canvas.line_to(Point::new(cx + s * 0.5, self.staff_y - s * 0.5));
-        canvas.line_to(Point::new(cx + s * 0.3, self.staff_y - s * 1.0));
-        canvas.line_to(Point::new(cx - s * 0.2, self.staff_y - s * 1.2));
-        canvas.line_to(Point::new(cx - s * 0.5, self.staff_y - s * 1.0));
+        canvas.line_to(Point::new(cx - s * 0.8, y + s * 1.5));
+        canvas.line_to(Point::new(cx - s * 0.5, y + s * 0.5));
+        canvas.line_to(Point::new(cx + s * 0.3, y));
+        canvas.line_to(Point::new(cx + s * 0.5, y - s * 0.5));
+        canvas.line_to(Point::new(cx + s * 0.3, y - s * 1.0));
+        canvas.line_to(Point::new(cx - s * 0.2, y - s * 1.2));
+        canvas.line_to(Point::new(cx - s * 0.5, y - s * 1.0));
 
         // Cross through and go up
-        canvas.line_to(Point::new(cx, self.staff_y - s * 0.3));
+        canvas.line_to(Point::new(cx, y - s * 0.3));
         canvas.line_to(Point::new(cx + s * 0.2, top_y + s));
         canvas.line_to(Point::new(cx, top_y));
 
         canvas.stroke();
 
         // Bottom curl
-        canvas.begin_path();
-        canvas.move_to(Point::new(cx, bottom_y));
-        canvas.line_to(Point::new(cx + s * 0.3, bottom_y - s * 0.3));
-        canvas.line_to(Point::new(cx + s * 0.2, bottom_y - s * 0.6));
-        canvas.line_to(Point::new(cx - s * 0.1, bottom_y - s * 0.4));
-        canvas.stroke();
+        stroke_line(
+            canvas,
+            &[
+                (cx, bottom_y),
+                (cx + s * 0.3, bottom_y - s * 0.3),
+                (cx + s * 0.2, bottom_y - s * 0.6),
+                (cx - s * 0.1, bottom_y - s * 0.4),
+            ],
+        );
     }
 
     /// Draw bass (F) clef
@@ -132,44 +140,32 @@ impl ClefElement {
         let cx = self.x + s;
 
         // F clef centers on the F line (line 4)
-        let f_line_y = self.staff_y - s * 0.5;
+        let f_line_y = self.line_y();
 
         canvas.line_width(2.0 * self.scale);
 
         // Main body (curved shape)
-        canvas.begin_path();
-        canvas.move_to(Point::new(cx, f_line_y - s * 0.3));
-        canvas.line_to(Point::new(cx + s * 0.8, f_line_y - s * 0.5));
-        canvas.line_to(Point::new(cx + s, f_line_y));
-        canvas.line_to(Point::new(cx + s * 0.8, f_line_y + s * 0.5));
-        canvas.line_to(Point::new(cx + s * 0.3, f_line_y + s));
-        canvas.line_to(Point::new(cx - s * 0.2, f_line_y + s * 1.2));
-        canvas.line_to(Point::new(cx - s * 0.4, f_line_y + s));
-        canvas.stroke();
+        stroke_line(
+            canvas,
+            &[
+                (cx, f_line_y - s * 0.3),
+                (cx + s * 0.8, f_line_y - s * 0.5),
+                (cx + s, f_line_y),
+                (cx + s * 0.8, f_line_y + s * 0.5),
+                (cx + s * 0.3, f_line_y + s),
+                (cx - s * 0.2, f_line_y + s * 1.2),
+                (cx - s * 0.4, f_line_y + s),
+            ],
+        );
 
         // Dot at the start
-        canvas.begin_path();
-        canvas.add_circle(mkgraphic::support::circle::Circle::new(
-            Point::new(cx - s * 0.2, f_line_y),
-            s * 0.25,
-        ));
-        canvas.fill();
+        fill_circle(canvas, (cx - s * 0.2, f_line_y), s * 0.25);
 
         // Two dots to the right
         let dot_x = cx + s * 1.3;
-        canvas.begin_path();
-        canvas.add_circle(mkgraphic::support::circle::Circle::new(
-            Point::new(dot_x, f_line_y - s * 0.5),
-            s * 0.15,
-        ));
-        canvas.fill();
+        fill_circle(canvas, (dot_x, f_line_y - s * 0.5), s * 0.15);
 
-        canvas.begin_path();
-        canvas.add_circle(mkgraphic::support::circle::Circle::new(
-            Point::new(dot_x, f_line_y + s * 0.5),
-            s * 0.15,
-        ));
-        canvas.fill();
+        fill_circle(canvas, (dot_x, f_line_y + s * 0.5), s * 0.15);
     }
 
     /// Draw C clef (alto/tenor)
@@ -177,42 +173,49 @@ impl ClefElement {
         let s = STAFF_SPACE * self.scale;
         let cx = self.x + s * 0.5;
 
-        // C clef line position based on clef.line()
-        let line_offset = (3 - self.clef.line() as i8) as f32;
-        let c_line_y = self.staff_y + line_offset * s * 0.5;
+        let c_line_y = self.line_y();
 
         canvas.line_width(2.0 * self.scale);
 
         // Left vertical bars
-        canvas.begin_path();
-        canvas.move_to(Point::new(cx, c_line_y - s * 2.0));
-        canvas.line_to(Point::new(cx, c_line_y + s * 2.0));
-        canvas.stroke();
+        stroke_line(
+            canvas,
+            &[(cx, c_line_y - s * 2.0), (cx, c_line_y + s * 2.0)],
+        );
 
         canvas.line_width(4.0 * self.scale);
-        canvas.begin_path();
-        canvas.move_to(Point::new(cx + s * 0.3, c_line_y - s * 2.0));
-        canvas.line_to(Point::new(cx + s * 0.3, c_line_y + s * 2.0));
-        canvas.stroke();
+        stroke_line(
+            canvas,
+            &[
+                (cx + s * 0.3, c_line_y - s * 2.0),
+                (cx + s * 0.3, c_line_y + s * 2.0),
+            ],
+        );
 
         // Right curved sections
         canvas.line_width(2.0 * self.scale);
 
         // Top curve
-        canvas.begin_path();
-        canvas.move_to(Point::new(cx + s * 0.5, c_line_y - s * 2.0));
-        canvas.line_to(Point::new(cx + s * 1.5, c_line_y - s * 1.5));
-        canvas.line_to(Point::new(cx + s * 1.8, c_line_y - s * 0.5));
-        canvas.line_to(Point::new(cx + s * 1.5, c_line_y));
-        canvas.stroke();
+        stroke_line(
+            canvas,
+            &[
+                (cx + s * 0.5, c_line_y - s * 2.0),
+                (cx + s * 1.5, c_line_y - s * 1.5),
+                (cx + s * 1.8, c_line_y - s * 0.5),
+                (cx + s * 1.5, c_line_y),
+            ],
+        );
 
         // Bottom curve
-        canvas.begin_path();
-        canvas.move_to(Point::new(cx + s * 0.5, c_line_y + s * 2.0));
-        canvas.line_to(Point::new(cx + s * 1.5, c_line_y + s * 1.5));
-        canvas.line_to(Point::new(cx + s * 1.8, c_line_y + s * 0.5));
-        canvas.line_to(Point::new(cx + s * 1.5, c_line_y));
-        canvas.stroke();
+        stroke_line(
+            canvas,
+            &[
+                (cx + s * 0.5, c_line_y + s * 2.0),
+                (cx + s * 1.5, c_line_y + s * 1.5),
+                (cx + s * 1.8, c_line_y + s * 0.5),
+                (cx + s * 1.5, c_line_y),
+            ],
+        );
     }
 
     /// Draw percussion clef
@@ -223,15 +226,21 @@ impl ClefElement {
         canvas.line_width(4.0 * self.scale);
 
         // Two thick vertical lines
-        canvas.begin_path();
-        canvas.move_to(Point::new(cx - s * 0.3, self.staff_y - s));
-        canvas.line_to(Point::new(cx - s * 0.3, self.staff_y + s));
-        canvas.stroke();
+        stroke_line(
+            canvas,
+            &[
+                (cx - s * 0.3, self.staff_y - s),
+                (cx - s * 0.3, self.staff_y + s),
+            ],
+        );
 
-        canvas.begin_path();
-        canvas.move_to(Point::new(cx + s * 0.3, self.staff_y - s));
-        canvas.line_to(Point::new(cx + s * 0.3, self.staff_y + s));
-        canvas.stroke();
+        stroke_line(
+            canvas,
+            &[
+                (cx + s * 0.3, self.staff_y - s),
+                (cx + s * 0.3, self.staff_y + s),
+            ],
+        );
     }
 
     /// Draw tab clef
@@ -245,43 +254,40 @@ impl ClefElement {
 
         // T
         let t_y = self.staff_y - s * 1.5;
-        canvas.begin_path();
-        canvas.move_to(Point::new(cx - s * 0.4, t_y));
-        canvas.line_to(Point::new(cx + s * 0.4, t_y));
-        canvas.stroke();
+        stroke_line(canvas, &[(cx - s * 0.4, t_y), (cx + s * 0.4, t_y)]);
 
-        canvas.begin_path();
-        canvas.move_to(Point::new(cx, t_y));
-        canvas.line_to(Point::new(cx, t_y + s * 0.8));
-        canvas.stroke();
+        stroke_line(canvas, &[(cx, t_y), (cx, t_y + s * 0.8)]);
 
         // A
         let a_y = self.staff_y;
-        canvas.begin_path();
-        canvas.move_to(Point::new(cx - s * 0.3, a_y + s * 0.4));
-        canvas.line_to(Point::new(cx, a_y - s * 0.4));
-        canvas.line_to(Point::new(cx + s * 0.3, a_y + s * 0.4));
-        canvas.stroke();
+        stroke_line(
+            canvas,
+            &[
+                (cx - s * 0.3, a_y + s * 0.4),
+                (cx, a_y - s * 0.4),
+                (cx + s * 0.3, a_y + s * 0.4),
+            ],
+        );
 
-        canvas.begin_path();
-        canvas.move_to(Point::new(cx - s * 0.15, a_y));
-        canvas.line_to(Point::new(cx + s * 0.15, a_y));
-        canvas.stroke();
+        stroke_line(canvas, &[(cx - s * 0.15, a_y), (cx + s * 0.15, a_y)]);
 
         // B
         let b_y = self.staff_y + s * 1.5;
-        canvas.begin_path();
-        canvas.move_to(Point::new(cx - s * 0.2, b_y - s * 0.4));
-        canvas.line_to(Point::new(cx - s * 0.2, b_y + s * 0.4));
-        canvas.stroke();
+        stroke_line(
+            canvas,
+            &[(cx - s * 0.2, b_y - s * 0.4), (cx - s * 0.2, b_y + s * 0.4)],
+        );
 
-        canvas.begin_path();
-        canvas.move_to(Point::new(cx - s * 0.2, b_y - s * 0.4));
-        canvas.line_to(Point::new(cx + s * 0.2, b_y - s * 0.2));
-        canvas.line_to(Point::new(cx - s * 0.2, b_y));
-        canvas.line_to(Point::new(cx + s * 0.2, b_y + s * 0.2));
-        canvas.line_to(Point::new(cx - s * 0.2, b_y + s * 0.4));
-        canvas.stroke();
+        stroke_line(
+            canvas,
+            &[
+                (cx - s * 0.2, b_y - s * 0.4),
+                (cx + s * 0.2, b_y - s * 0.2),
+                (cx - s * 0.2, b_y),
+                (cx + s * 0.2, b_y + s * 0.2),
+                (cx - s * 0.2, b_y + s * 0.4),
+            ],
+        );
     }
 
     /// Draw octave marker (8va, 8vb, etc.)
@@ -297,19 +303,9 @@ impl ClefElement {
 
         // Draw "8" (simplified)
         let eight_x = self.x + self.width() * 0.5;
-        canvas.begin_path();
-        canvas.add_circle(mkgraphic::support::circle::Circle::new(
-            Point::new(eight_x, marker_y - s * 0.15),
-            s * 0.2,
-        ));
-        canvas.stroke();
+        stroke_circle(canvas, (eight_x, marker_y - s * 0.15), s * 0.2);
 
-        canvas.begin_path();
-        canvas.add_circle(mkgraphic::support::circle::Circle::new(
-            Point::new(eight_x, marker_y + s * 0.15),
-            s * 0.25,
-        ));
-        canvas.stroke();
+        stroke_circle(canvas, (eight_x, marker_y + s * 0.15), s * 0.25);
     }
 }
 
@@ -318,8 +314,10 @@ impl Element for ClefElement {
         ViewLimits::fixed(self.width(), STAFF_HEIGHT)
     }
 
-    fn draw(&self, _ctx: &Context) {
-        // Actual drawing happens via draw_to_canvas
+    fn draw(&self, ctx: &Context) {
+        let mut clef = self.clone();
+        clef.set_position(ctx.bounds.left, ctx.bounds.center().y);
+        clef.draw_to_canvas(&mut ctx.canvas.borrow_mut(), &RenderConfig::default());
     }
 
     fn as_any(&self) -> &dyn Any {
