@@ -15,9 +15,9 @@
 //! dominant emphasis, etc.) is preserved, and a clearly-tonal passage
 //! resolves to the correct key regardless.
 
-use crate::core::{Note, Pitch, Step};
-use crate::notation::{Key, KeyMode};
-use crate::stream::Part;
+use crate::core::{Note, Pitch};
+use crate::notation::{Key, KeyMode, sharps_to_pitch};
+use crate::stream::{MusicElement, Part};
 
 /// Which published key-profile weighting to use for key-finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -128,10 +128,13 @@ fn correlation(a: &[f64; 12], b: &[f64; 12]) -> f64 {
         variance_b += db * db;
     }
 
-    if variance_a <= 0.0 || variance_b <= 0.0 {
-        return 0.0;
+    let correlation = covariance / (variance_a.sqrt() * variance_b.sqrt());
+    // Also for a distribution with infinite or undefined values
+    if correlation.is_finite() {
+        correlation
+    } else {
+        0.0
     }
-    covariance / (variance_a.sqrt() * variance_b.sqrt())
 }
 
 /// Rotate a tonic-relative profile so index `pc` holds the weight for
@@ -145,35 +148,34 @@ fn rotate(profile: &[f64; 12], tonic_pc: usize) -> [f64; 12] {
     rotated
 }
 
-/// A conventional (sharps-preferred) spelling for a pitch class. Key-
-/// finding fundamentally identifies a tonic *pitch class*; picking the
-/// prettiest enharmonic spelling for a given key (e.g. Bb over A# for F
-/// major) is a separate, secondary concern this simplifies by always
-/// preferring sharps.
-fn pitch_class_to_pitch(pc: usize) -> Pitch {
-    let (step, accidental) = match pc {
-        0 => (Step::C, None),
-        1 => (Step::C, Some(crate::core::Accidental::Sharp)),
-        2 => (Step::D, None),
-        3 => (Step::D, Some(crate::core::Accidental::Sharp)),
-        4 => (Step::E, None),
-        5 => (Step::F, None),
-        6 => (Step::F, Some(crate::core::Accidental::Sharp)),
-        7 => (Step::G, None),
-        8 => (Step::G, Some(crate::core::Accidental::Sharp)),
-        9 => (Step::A, None),
-        10 => (Step::A, Some(crate::core::Accidental::Sharp)),
-        11 => (Step::B, None),
-        _ => unreachable!("pitch class is always 0..12"),
-    };
-    Pitch::from_parts(step, None, accidental)
+/// The tonic of the key with the fewest accidentals for a pitch class: Bb
+/// rather than A# major, but G# rather than Ab minor. F#/Gb major and
+/// D#/Eb minor have 6 each; `flats` chooses between them.
+fn spell_tonic(pc: usize, mode: KeyMode, flats: bool) -> Pitch {
+    let minor = mode == KeyMode::Minor;
+    (-6..=6i8)
+        .map(|sharps| (sharps, sharps_to_pitch(sharps, minor)))
+        .filter(|(_, tonic)| usize::from(tonic.pitch_class()) == pc)
+        .min_by_key(|(sharps, _)| (sharps.abs(), (*sharps < 0) != flats))
+        .map(|(_, tonic)| tonic)
+        .expect("a key with at most 6 accidentals for each pitch class")
 }
 
 /// Find the best-fitting key for a pitch-class distribution (see
 /// `pitch_class_distribution`) using `algorithm`'s profile: correlate the
 /// distribution against all 24 major/minor rotations and return the
-/// highest-correlating one.
+/// highest-correlating one. The tonic is spelled for the key signature with
+/// the fewest accidentals, with sharps where F# and Gb major or D# and Eb
+/// minor are possible.
 pub fn find_key(distribution: &[f64; 12], algorithm: KeyFindingAlgorithm) -> KeyAnalysisResult {
+    find_key_spelled(distribution, algorithm, false)
+}
+
+fn find_key_spelled(
+    distribution: &[f64; 12],
+    algorithm: KeyFindingAlgorithm,
+    flats: bool,
+) -> KeyAnalysisResult {
     let (major_profile, minor_profile) = algorithm.profiles();
 
     let mut best_correlation = f64::NEG_INFINITY;
@@ -196,19 +198,44 @@ pub fn find_key(distribution: &[f64; 12], algorithm: KeyFindingAlgorithm) -> Key
     }
 
     KeyAnalysisResult {
-        key: Key::new(pitch_class_to_pitch(best_tonic_pc), best_mode),
+        key: Key::new(spell_tonic(best_tonic_pc, best_mode, flats), best_mode),
         correlation: best_correlation,
     }
 }
 
-/// Analyze a `Part`'s melodic content (via `Part::find_consecutive_notes`
-/// — chords aren't currently included) to find its best-fitting key.
-/// Mirrors music21's `analyzeStream`/`Stream.analyze('key')` dispatcher
-/// for this algorithm family.
-pub fn analyze_part(part: &Part, algorithm: KeyFindingAlgorithm) -> KeyAnalysisResult {
-    let notes = part.find_consecutive_notes();
+/// Find the best-fitting key of notes and chords, each pitch weighted by its
+/// duration, and the `tonal_certainty` of it. Where a key can be written
+/// with 6 sharps or 6 flats, the accidentals of the notes decide.
+pub(super) fn analyze_elements<'a>(
+    elements: impl Iterator<Item = &'a MusicElement>,
+    algorithm: KeyFindingAlgorithm,
+) -> (KeyAnalysisResult, f64) {
+    let mut notes = Vec::new();
+    for element in elements {
+        match element {
+            MusicElement::Note(note) => notes.push(note.clone()),
+            MusicElement::Chord(chord) => notes.extend_from_slice(chord.notes()),
+            MusicElement::Rest(_) => {}
+        }
+    }
+    let accidentals: f64 = notes
+        .iter()
+        .filter_map(|note| note.pitch().accidental())
+        .map(|accidental| accidental.alter())
+        .sum();
+
     let distribution = pitch_class_distribution(&notes);
-    find_key(&distribution, algorithm)
+    (
+        find_key_spelled(&distribution, algorithm, accidentals < 0.0),
+        tonal_certainty(&distribution, algorithm),
+    )
+}
+
+/// Find the best-fitting key of a `Part`'s notes and chords. Mirrors
+/// music21's `analyzeStream`/`Stream.analyze('key')` dispatcher for this
+/// algorithm family.
+pub fn analyze_part(part: &Part, algorithm: KeyFindingAlgorithm) -> KeyAnalysisResult {
+    analyze_part_with_certainty(part, algorithm).0
 }
 
 /// A confidence score for how decisively `algorithm` prefers its
@@ -228,7 +255,7 @@ pub fn tonal_certainty(distribution: &[f64; 12], algorithm: KeyFindingAlgorithm)
         correlations.push(correlation(distribution, &rotate(&major_profile, tonic_pc)));
         correlations.push(correlation(distribution, &rotate(&minor_profile, tonic_pc)));
     }
-    correlations.sort_by(|a, b| b.partial_cmp(a).unwrap());
+    correlations.sort_by(|a, b| b.total_cmp(a));
 
     let best = correlations[0];
     let second = correlations.get(1).copied().unwrap_or(0.0);
@@ -243,19 +270,20 @@ pub fn analyze_part_with_certainty(
     part: &Part,
     algorithm: KeyFindingAlgorithm,
 ) -> (KeyAnalysisResult, f64) {
-    let notes = part.find_consecutive_notes();
-    let distribution = pitch_class_distribution(&notes);
-    (
-        find_key(&distribution, algorithm),
-        tonal_certainty(&distribution, algorithm),
+    analyze_elements(
+        part.measures()
+            .iter()
+            .flat_map(|m| m.elements())
+            .map(|(_, e)| e),
+        algorithm,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::Duration;
-    use crate::stream::{Measure, MusicElement};
+    use crate::core::{Chord, Duration, Step};
+    use crate::stream::Measure;
 
     fn note(step: Step, duration: Duration) -> Note {
         Note::new(Pitch::from_parts(step, Some(4), None), duration)
@@ -288,6 +316,73 @@ mod tests {
         }
         part.add_measure(measure);
         part
+    }
+
+    #[test]
+    fn test_tonics_are_spelled_for_their_key_signature() {
+        let names = |mode, flats| -> Vec<String> {
+            (0..12)
+                .map(|pc| spell_tonic(pc, mode, flats).name())
+                .collect()
+        };
+        assert_eq!(
+            names(KeyMode::Major, false),
+            [
+                "C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"
+            ]
+        );
+        assert_eq!(
+            names(KeyMode::Minor, false),
+            [
+                "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "Bb", "B"
+            ]
+        );
+        assert_eq!(names(KeyMode::Major, true)[6], "Gb");
+        assert_eq!(names(KeyMode::Minor, true)[3], "Eb");
+    }
+
+    #[test]
+    fn test_chords_count_and_their_spelling_decides() {
+        for (chords, tonic) in [
+            (
+                [
+                    ["Gb3", "Bb3", "Db4"],
+                    ["Cb4", "Eb4", "Gb4"],
+                    ["Db4", "F4", "Ab4"],
+                ],
+                "Gb",
+            ),
+            (
+                [
+                    ["F#3", "A#3", "C#4"],
+                    ["B3", "D#4", "F#4"],
+                    ["C#4", "E#4", "G#4"],
+                ],
+                "F#",
+            ),
+        ] {
+            let mut measure = Measure::new(1);
+            for (offset, pitches) in [chords[0], chords[1], chords[2], chords[0]]
+                .iter()
+                .enumerate()
+            {
+                let chord = Chord::from_pitch_strings(pitches, Duration::quarter()).unwrap();
+                measure.insert((offset as i64).into(), MusicElement::Chord(chord));
+            }
+            let mut part = Part::new();
+            part.add_measure(measure);
+            let result = analyze_part(&part, KeyFindingAlgorithm::KrumhanslSchmuckler);
+            assert_eq!(result.key.tonic().name(), tonic);
+            assert_eq!(result.key.mode(), KeyMode::Major);
+        }
+    }
+
+    #[test]
+    fn test_undefined_weights_do_not_panic() {
+        let distribution = [f64::NAN; 12];
+        let algorithm = KeyFindingAlgorithm::KrumhanslSchmuckler;
+        assert_eq!(find_key(&distribution, algorithm).correlation, 0.0);
+        assert_eq!(tonal_certainty(&distribution, algorithm), 0.0);
     }
 
     #[test]

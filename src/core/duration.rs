@@ -736,20 +736,50 @@ impl FromStr for Duration {
         // Try to parse as a fraction (e.g., "1/4" for quarter note)
         if let Some((num, denom)) = s.split_once('/')
             && let (Ok(n), Ok(d)) = (num.trim().parse::<i64>(), denom.trim().parse::<i64>())
+            && d != 0
         {
             return Ok(Duration::from_quarter_length(Fraction::new(n, d)));
         }
 
-        // Try to parse as a decimal
-        if let Ok(f) = s.parse::<f64>() {
-            // Convert to fraction (approximate)
-            let denom = 256i64;
-            let numer = (f * denom as f64).round() as i64;
-            return Ok(Duration::from_quarter_length(Fraction::new(numer, denom)));
+        if let Some(quarter_length) = parse_decimal(s) {
+            return Ok(Duration::from_quarter_length(quarter_length));
         }
 
         Err(ParseError::InvalidDurationType(s.to_string()))
     }
+}
+
+/// Parse a decimal number without exponent. The result is exact, except that
+/// a rounded third, sixth, fifth and so on ("0.33", "0.667") gives the tuplet
+/// length that it stands for.
+fn parse_decimal(s: &str) -> Option<Fraction> {
+    let digits = s.trim();
+    let (whole, decimals) = digits.split_once('.').unwrap_or((digits, ""));
+    let is_number = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    if whole.len() + decimals.len() == 0
+        || whole.len() > 6
+        || decimals.len() > 9
+        || !is_number(whole)
+        || !is_number(decimals)
+    {
+        return None;
+    }
+
+    let scale = 10i64.pow(decimals.len() as u32);
+    let number: i64 = format!("{whole}{decimals}").parse().ok()?;
+    let exact = Fraction::new(number, scale);
+    if decimals.len() < 2 || exact.denom().count_ones() == 1 {
+        return Some(exact);
+    }
+    let tuplet = [3, 6, 12, 24, 48, 5, 10, 20, 40, 7, 14, 28, 9, 18, 36]
+        .into_iter()
+        .map(|denom| Fraction::new((exact * Fraction::from(denom)).round().to_integer(), denom))
+        .find(|tuplet| {
+            // Less than one unit of the last digit off, rounded or cut off
+            let difference = (*tuplet - exact) * Fraction::from(scale);
+            difference > Fraction::from(-1) && difference < Fraction::from(1)
+        });
+    Some(tuplet.unwrap_or(exact))
 }
 
 /// A grace-note duration: grace notes take zero actual performed quarter
@@ -798,6 +828,29 @@ impl GraceDuration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_decimal_durations() {
+        let parse = |s: &str| s.parse::<Duration>().map(|d| d.quarter_length()).ok();
+        for (text, numer, denom) in [
+            ("1.5", 3, 2),
+            ("0.0625", 1, 16),
+            ("0.001953125", 1, 512),
+            ("0.33", 1, 3),
+            ("0.333333", 1, 3),
+            ("0.67", 2, 3),
+            ("0.6666", 2, 3),
+            ("0.17", 1, 6),
+            ("0.2", 1, 5),
+            ("0.143", 1, 7),
+            (".5", 1, 2),
+        ] {
+            assert_eq!(parse(text), Some(Fraction::new(numer, denom)), "{text}");
+        }
+        for text in ["", ".", "-1.5", "nan", "inf", "1/0", "1.5.2"] {
+            assert_eq!(parse(text), None, "{text}");
+        }
+    }
 
     #[test]
     fn test_new_duration_type_variants() {

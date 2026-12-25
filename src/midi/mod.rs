@@ -3,17 +3,21 @@
 //! This module provides support for reading and writing Standard MIDI Files (SMF),
 //! as well as types for representing MIDI messages and events.
 
+mod binasc;
 mod event;
 mod file;
 mod message;
 mod track;
 mod translate;
+mod tuning;
 
+pub use binasc::{binasc_to_bytes, bytes_to_binasc};
 pub use event::{MidiEvent, NoteSortOrder, compare_events};
 pub use file::{MidiFile, TickState, TrackState};
 pub use message::{MetaEvent, MidiMessage, frequency_to_semitones};
 pub use track::MidiTrack;
 pub use translate::{MidiToScore, ScoreToMidi};
+pub use tuning::MidiTuning;
 
 use thiserror::Error;
 
@@ -74,6 +78,13 @@ pub enum MidiError {
 
     #[error("track index out of bounds: {0}")]
     TrackOutOfBounds(usize),
+
+    #[error("line {line}: {message}: {word}")]
+    InvalidText {
+        line: usize,
+        word: String,
+        message: &'static str,
+    },
 }
 
 /// Standard MIDI controller numbers

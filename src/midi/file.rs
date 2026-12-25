@@ -9,7 +9,7 @@ use std::path::Path;
 use super::event::{MidiEvent, NoteSortOrder};
 use super::message::{MetaEvent, MidiMessage, read_varlen, write_varlen};
 use super::track::MidiTrack;
-use super::{MidiError, MidiFormat};
+use super::{MidiError, MidiFormat, binasc_to_bytes, bytes_to_binasc};
 
 /// Whether a `MidiFile`'s tracks are stored separately or have been merged
 /// into a single track by `join_tracks`.
@@ -168,6 +168,17 @@ impl MidiFile {
         }
 
         data
+    }
+
+    /// Parse a MIDI file from Binasc text (see `binasc_to_bytes`)
+    pub fn from_binasc(text: &str) -> Result<Self, MidiError> {
+        Self::from_bytes(&binasc_to_bytes(text)?)
+    }
+
+    /// Write this file as Binasc text, with `comments` that explain it
+    /// (see `bytes_to_binasc`)
+    pub fn to_binasc(&self, comments: bool) -> Result<String, MidiError> {
+        bytes_to_binasc(&self.to_bytes(), comments)
     }
 
     /// Get the format

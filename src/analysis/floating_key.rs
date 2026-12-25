@@ -5,7 +5,7 @@
 
 use crate::stream::Part;
 
-use super::discrete::{KeyAnalysisResult, KeyFindingAlgorithm, find_key, pitch_class_distribution};
+use super::discrete::{KeyAnalysisResult, KeyFindingAlgorithm, analyze_elements};
 
 /// One sliding-window position's local key-finding result.
 #[derive(Debug, Clone, PartialEq)]
@@ -36,12 +36,11 @@ pub fn analyze_floating_key(
     let mut start = 0;
     while start < num_measures {
         let end = (start + window_size).min(num_measures);
-        let notes: Vec<_> = (start..end)
-            .filter_map(|i| part.measure(i))
-            .flat_map(|m| m.notes().cloned())
-            .collect();
-        let distribution = pitch_class_distribution(&notes);
-        let result = find_key(&distribution, algorithm);
+        let elements = part.measures()[start..end]
+            .iter()
+            .flat_map(|m| m.elements())
+            .map(|(_, element)| element);
+        let (result, _) = analyze_elements(elements, algorithm);
         results.push(WindowedKeyResult {
             start_measure: start,
             window_size: end - start,

@@ -239,25 +239,54 @@ impl Measure {
         }
     }
 
-    /// Infer a plausible time signature from this measure's actual
-    /// content duration: a plain `N/4` if the content is a whole number
-    /// of quarter notes, else `N/8` if it's a whole number of eighths,
-    /// else a denominator scaled up from the duration's own fractional
-    /// form. Falls back to common time for an empty measure. Mirrors a
-    /// scoped subset of music21's `Measure.bestTimeSignature`.
+    /// Infer a plausible time signature from this measure's content: `N/4`
+    /// if it lasts a whole number of quarter notes, else the largest unit
+    /// (eighths, 16ths, ...) of which it is a whole number. A length that
+    /// no such unit fits, such as an incomplete triplet, is rounded up to
+    /// the next 64th. A length that a simple and a compound meter fit, such
+    /// as 3/4 and 6/8, gets the one in which fewer notes are held over a
+    /// beat, or the simple one. Falls back to common time for an empty
+    /// measure. Mirrors music21's `Measure.bestTimeSignature`.
     pub fn best_time_signature(&self) -> TimeSignature {
         let content = self.content_duration();
         if content <= Fraction::new(0, 1) {
             return TimeSignature::common_time();
         }
-        if *content.denom() == 1 {
-            return TimeSignature::new(*content.numer() as u8, 4);
+
+        // The number of 64ths in a quarter note is 16.
+        let sixty_fourths = (content * Fraction::from(16)).ceil().to_integer();
+        let mut numerator = sixty_fourths;
+        let mut denominator = 64u8;
+        while denominator > 4 && numerator % 2 == 0 {
+            numerator /= 2;
+            denominator /= 2;
         }
-        let eighths = content * Fraction::from(2);
-        if *eighths.denom() == 1 {
-            return TimeSignature::new(*eighths.numer() as u8, 8);
+        while numerator > i64::from(u8::MAX) && denominator > 1 {
+            numerator = (numerator + 1) / 2;
+            denominator /= 2;
         }
-        TimeSignature::new(*content.numer() as u8, (*content.denom() as u16 * 4) as u8)
+        let simple = TimeSignature::new(numerator.min(i64::from(u8::MAX)) as u8, denominator);
+
+        // Quarters in threes can be eighths in groups of three as well.
+        if denominator == 4 && numerator % 3 == 0 && numerator <= 6 {
+            let dotted_quarter = Fraction::new(3, 2);
+            if self.held_over_beats(dotted_quarter) < self.held_over_beats(Fraction::new(1, 1)) {
+                return TimeSignature::new(numerator as u8 * 2, 8);
+            }
+        }
+        simple
+    }
+
+    /// The number of elements that start between two beats of this length
+    /// and last past the second one
+    fn held_over_beats(&self, beat: Fraction) -> usize {
+        self.elements()
+            .iter()
+            .filter(|(start, element)| {
+                let next_beat = (*start / beat).ceil() * beat;
+                *start < next_beat && next_beat < *start + element.quarter_length()
+            })
+            .count()
     }
 
     /// Treat this (presumably underfull pickup) measure as sitting at
@@ -511,5 +540,30 @@ mod tests {
 
         measure.set_clef(Clef::bass());
         assert_eq!(measure.clef(), Some(&Clef::bass()));
+    }
+
+    #[test]
+    fn test_best_time_signature_of_unusual_lengths() {
+        let best = |lengths: &[(i64, i64)]| {
+            let mut measure = Measure::new(1);
+            for &(n, d) in lengths {
+                measure.append(MusicElement::Rest(Rest::new(
+                    Duration::from_quarter_length(Fraction::new(n, d)),
+                )));
+            }
+            measure.best_time_signature()
+        };
+        assert_eq!(best(&[(1, 1), (1, 1), (1, 1)]), TimeSignature::new(3, 4));
+        // Two dotted quarters, or quarter and eighth twice
+        assert_eq!(best(&[(3, 2), (3, 2)]), TimeSignature::new(6, 8));
+        let compound = [(1, 1), (1, 2), (1, 1), (1, 2)];
+        assert_eq!(best(&compound), TimeSignature::new(6, 8));
+        assert_eq!(best(&[(3, 2); 3]), TimeSignature::new(9, 8));
+        assert_eq!(best(&[(3, 2); 4]), TimeSignature::new(12, 8));
+        assert_eq!(best(&[(5, 4)]), TimeSignature::new(5, 16));
+        // An incomplete triplet
+        assert_eq!(best(&[(1, 3)]), TimeSignature::new(3, 32));
+        // Too long for quarters
+        assert_eq!(best(&[(400, 1)]), TimeSignature::new(200, 2));
     }
 }

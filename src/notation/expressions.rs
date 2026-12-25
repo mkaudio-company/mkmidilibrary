@@ -132,16 +132,28 @@ impl Ornament {
     }
 
     /// Expand this ornament into the actual performed notes for
-    /// `main_note`, in `key`'s tonal context: the main note's duration is
-    /// divided evenly among the notes `resolve_ornamental_pitches`
-    /// produces. A trill repeats its 2-note (main/upper) pattern enough
-    /// times to fill the duration at roughly a 16th-note pace (clamped to
-    /// a sane range); a turn/mordent plays its fixed pattern exactly
-    /// once. Mirrors (a simplified form of) music21's `Ornament.realize`/
-    /// `fillListOfRealizedNotes`.
+    /// `main_note`, in `key`'s tonal context. A trill repeats its 2-note
+    /// (main/upper) pattern enough times to fill the duration at roughly a
+    /// 16th-note pace (clamped to a sane range). A mordent plays its first
+    /// two notes as 32nds (or as a quarter of a shorter note each) and holds
+    /// the main note for the rest. A turn divides the duration evenly among
+    /// its four notes. Mirrors music21's `Ornament.realize`.
     pub fn realize(&self, main_note: &Note, key: &Key) -> Vec<Note> {
         let pattern = self.resolve_ornamental_pitches(main_note.pitch(), key);
         let total = main_note.duration().quarter_length();
+
+        if matches!(
+            self.kind,
+            OrnamentKind::Mordent | OrnamentKind::InvertedMordent
+        ) {
+            let short = Fraction::new(1, 8).min(total / Fraction::from(4));
+            let lengths = [short, short, total - short - short];
+            return pattern
+                .into_iter()
+                .zip(lengths)
+                .map(|(pitch, length)| Note::new(pitch, Duration::from_quarter_length(length)))
+                .collect();
+        }
 
         let note_count = match self.kind {
             OrnamentKind::Trill => {
@@ -445,6 +457,28 @@ mod tests {
             let expected = if i % 2 == 0 { "C" } else { "D" };
             assert_eq!(n.pitch().name(), expected);
         }
+    }
+
+    #[test]
+    fn test_mordent_realize_holds_the_main_note() {
+        let lengths = |duration: Duration| -> Vec<Fraction> {
+            let note = Note::new("C5".parse().unwrap(), duration);
+            Ornament::mordent()
+                .realize(&note, &c_major_key())
+                .iter()
+                .map(|n| n.duration().quarter_length())
+                .collect()
+        };
+        let eighth = Fraction::new(1, 8);
+        assert_eq!(
+            lengths(Duration::quarter()),
+            [eighth, eighth, Fraction::new(3, 4)]
+        );
+        let sixteenth = Fraction::new(1, 16);
+        assert_eq!(
+            lengths(Duration::sixteenth()),
+            [sixteenth, sixteenth, eighth]
+        );
     }
 
     #[test]

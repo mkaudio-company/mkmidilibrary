@@ -176,16 +176,33 @@ mkmidilibrary/
 | Linux    | ALSA sequencer (implemented; compiled but not yet tested with devices) |
 | Windows  | Windows MM (implemented; compiled but not yet tested with devices) |
 
-## Known Limitations / Out of Scope
+## Known Limitations
 
-A few upstream (music21/midifile/rtmidi) capabilities are intentionally not implemented, rather than silently missing:
-
-- **Binasc** (midifile's ASCII&#8596;binary MIDI text format) is not implemented.
-- **MTS tuning SysEx** (MIDI Tuning Standard bulk/single-note tuning dump builders) is not implemented.
-- **Forte set-class labels** (`Chord::forte_class`) only cover trichords and tetrachords (Forte 3-1..3-12, 4-1..4-Z29) — pentachords and larger return `None` rather than a hand-transcribed (and unverifiable in this environment) larger table.
-- Several analysis/notation routines (`Score::chordify`, `analysis::discrete`'s key-finding profiles, `Part::best_time_signature`, etc.) are scoped, documented subsets of their music21 namesakes — see each function's doc comment for the specific simplification.
+- Rendered clefs and flats are simplified shapes, not glyphs of a music font.
+- `Chord::common_name` knows the usual chords, not every name in music21's table.
+- Handbell, woodwind and brass techniques are generic markers.
+- The Linux and Windows real-time backends have not been tested with devices.
 
 ## Changelog
+
+### Unreleased
+
+**Added**
+- Binasc text: `MidiFile::from_binasc`/`to_binasc`, `binasc_to_bytes` and `bytes_to_binasc`.
+- MIDI Tuning Standard messages: `MidiTuning` builds bulk dumps, dump requests, single-note changes and scale/octave tunings.
+- `Chord::forte_class` covers chords of 3 to 9 different pitch classes. `forte_class_tn` tells inversions apart (`3-11A`, `3-11B`).
+- Secondary beams, including partial ones: `Beam::beams_at`, `BeamType::PartialLeft` and `PartialRight`.
+- `ledger_lines` and `best_clef_among`; clefs are chosen by the number of ledger lines.
+
+**Changed**
+- `Score::chordify` keeps measures, time and key signatures, ties notes over slices and bar lines, and removes duplicate pitches.
+- `best_time_signature` finds compound meters and rounds odd lengths up.
+- Key finding includes chords and gives the usual spelling (B-flat, not A-sharp).
+- `beat_strength` follows the whole beat hierarchy: 1, 0.25, 0.5, 0.25 in 4/4.
+- Normal order and prime form are right for any input order. Prime forms are Rahn's, which differ from Forte's for six set classes.
+- Mordents hold the main note, and triplet quarter notes are no longer beamed.
+- Durations are parsed from exact decimals. A zero denominator, negative and non-finite values are errors.
+- `MidiError` and `BeamType` have new variants, so an exhaustive `match` needs new arms.
 
 ### 0.3.0
 
