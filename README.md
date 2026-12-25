@@ -37,7 +37,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-mkmidilibrary = "0.3"
+mkmidilibrary = "0.4"
 ```
 
 ### Feature Flags
@@ -49,7 +49,7 @@ To disable optional features:
 
 ```toml
 [dependencies]
-mkmidilibrary = { version = "0.3.0", default-features = false }
+mkmidilibrary = { version = "0.4.0", default-features = false }
 ```
 
 ## Quick Start
@@ -185,7 +185,7 @@ mkmidilibrary/
 
 ## Changelog
 
-### Unreleased
+### 0.4.0
 
 **Added**
 - Binasc text: `MidiFile::from_binasc`/`to_binasc`, `binasc_to_bytes` and `bytes_to_binasc`.
