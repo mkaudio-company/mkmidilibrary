@@ -37,7 +37,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-mkmidilibrary = "0.2"
+mkmidilibrary = "0.3"
 ```
 
 ### Feature Flags
@@ -49,7 +49,7 @@ To disable optional features:
 
 ```toml
 [dependencies]
-mkmidilibrary = { version = "0.2.0", default-features = false }
+mkmidilibrary = { version = "0.3.0", default-features = false }
 ```
 
 ## Quick Start
@@ -187,7 +187,7 @@ A few upstream (music21/midifile/rtmidi) capabilities are intentionally not impl
 
 ## Changelog
 
-### Unreleased
+### 0.3.0
 
 **Real-time MIDI**
 - Added the ALSA (Linux) and Windows MM backends, in place of stubs.

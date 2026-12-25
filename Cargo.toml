@@ -1,6 +1,6 @@
 [package]
 name = "mkmidilibrary"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "Music scoring and MIDI library for Rust"
 license = "MIT"
@@ -33,5 +33,5 @@ realtime = []
 graphics = ["mkgraphic"]
 
 [dependencies.mkgraphic]
-version = "0.3.1"
+version = "0.5"
 optional = true
