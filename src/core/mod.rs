@@ -27,7 +27,8 @@ pub use interval::{
 };
 pub use note::{
     Articulation, ArticulationMark, Expression, ExpressionType, Lyric, Note, NoteHead,
-    NoteHeadType, StemDirection, Tie, TieType, Unpitched, Volume, is_composite_lyric_set,
+    NoteHeadType, Placement, StemDirection, Syllabic, Tie, TieType, Unpitched, Volume,
+    is_composite_lyric_set,
 };
 pub use pitch::{Pitch, Step, update_accidental_display};
 pub use rest::{FullMeasureRest, Rest};

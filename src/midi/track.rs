@@ -2,6 +2,8 @@
 //!
 //! A track contains a sequence of MIDI events.
 
+use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::fmt;
 
 use super::event::{MidiEvent, NoteSortOrder, compare_events};
@@ -46,9 +48,52 @@ impl MidiTrack {
         self.name.as_deref()
     }
 
-    /// Set the track name
+    /// Set the track name. It is also the text of the track name event, which
+    /// is added when the track is written to a file.
     pub fn set_name(&mut self, name: impl Into<String>) {
-        self.name = Some(name.into());
+        let name = name.into();
+        let event = self
+            .events
+            .iter_mut()
+            .find_map(|event| match event.message_mut() {
+                MidiMessage::Meta(MetaEvent::TrackName(name)) => Some(name),
+                _ => None,
+            });
+        if let Some(event) = event {
+            event.clone_from(&name);
+        }
+        self.name = Some(name);
+    }
+
+    /// Get all events except end of track markers, with their absolute ticks
+    /// also if the track has delta times
+    pub(super) fn absolute_events(&self) -> impl Iterator<Item = (u64, &MidiEvent)> {
+        let mut time = 0;
+        self.events
+            .iter()
+            .map(move |event| {
+                time = self.advance(time, event);
+                (time, event)
+            })
+            .filter(|(_, event)| !is_end_of_track(event))
+    }
+
+    /// Sets the seconds of all events, from their absolute ticks.
+    pub(super) fn update_seconds(&mut self, seconds: impl Fn(u64) -> f64) {
+        let mut time = 0;
+        for i in 0..self.events.len() {
+            time = self.advance(time, &self.events[i]);
+            self.events[i].set_seconds(seconds(time));
+        }
+    }
+
+    /// Get the absolute tick of an event that follows one at `time`
+    fn advance(&self, time: u64, event: &MidiEvent) -> u64 {
+        if self.absolute_time {
+            event.tick()
+        } else {
+            time.saturating_add(event.tick())
+        }
     }
 
     /// Get all events
@@ -93,17 +138,29 @@ impl MidiTrack {
 
     /// Insert an event at a specific position
     pub fn insert_event(&mut self, index: usize, event: MidiEvent) {
+        for other in &mut self.events {
+            if let Some(linked) = other.linked_event().filter(|&linked| linked >= index) {
+                other.set_linked_event(Some(linked + 1));
+            }
+        }
         self.events.insert(index, event);
         self.sorted = false;
     }
 
     /// Remove an event at a specific position
     pub fn remove_event(&mut self, index: usize) -> Option<MidiEvent> {
-        if index < self.events.len() {
-            Some(self.events.remove(index))
-        } else {
-            None
+        if index >= self.events.len() {
+            return None;
         }
+        let removed = self.events.remove(index);
+        for other in &mut self.events {
+            match other.linked_event() {
+                Some(linked) if linked == index => other.set_linked_event(None),
+                Some(linked) if linked > index => other.set_linked_event(Some(linked - 1)),
+                _ => {}
+            }
+        }
+        Some(removed)
     }
 
     /// Clear all events
@@ -125,9 +182,28 @@ impl MidiTrack {
     /// Sort events by tick time with an explicit note-on/off tie-break order.
     pub fn sort_with_order(&mut self, order: NoteSortOrder) {
         if !self.sorted || order != NoteSortOrder::NoteOnsBeforeOffs {
-            self.events.sort_by(|a, b| compare_events(a, b, order));
+            self.sort_events(|a, b| compare_events(a, b, order));
             self.sorted = order == NoteSortOrder::NoteOnsBeforeOffs;
         }
+    }
+
+    /// Sorts the events, so that links still point to the same events.
+    fn sort_events(&mut self, mut compare: impl FnMut(&MidiEvent, &MidiEvent) -> Ordering) {
+        if !self.events.iter().any(MidiEvent::is_linked) {
+            self.events.sort_by(compare);
+            return;
+        }
+        let mut events: Vec<_> = self.events.drain(..).enumerate().collect();
+        events.sort_by(|(_, a), (_, b)| compare(a, b));
+        let mut positions = vec![0; events.len()];
+        for (position, (old, _)) in events.iter().enumerate() {
+            positions[*old] = position;
+        }
+        self.events.extend(events.into_iter().map(|(_, mut event)| {
+            let linked = event.linked_event().and_then(|old| positions.get(old));
+            event.set_linked_event(linked.copied());
+            event
+        }));
     }
 
     /// Check if events are sorted
@@ -156,9 +232,16 @@ impl MidiTrack {
         }
     }
 
-    /// Get the last tick time
+    /// Get the absolute tick time of the latest event
     pub fn last_tick(&self) -> u64 {
-        self.events.last().map(|e| e.tick()).unwrap_or(0)
+        self.events
+            .iter()
+            .scan(0, |time, event| {
+                *time = self.advance(*time, event);
+                Some(*time)
+            })
+            .max()
+            .unwrap_or(0)
     }
 
     /// Check if times are absolute
@@ -171,7 +254,7 @@ impl MidiTrack {
         if !self.absolute_time {
             let mut current_tick: u64 = 0;
             for event in &mut self.events {
-                current_tick += event.tick();
+                current_tick = current_tick.saturating_add(event.tick());
                 event.set_tick(current_tick);
             }
             self.absolute_time = true;
@@ -194,29 +277,8 @@ impl MidiTrack {
 
     /// Link note on/off events
     pub fn link_note_events(&mut self) {
-        self.sort();
-
-        // Track active notes by (channel, key)
-        let mut active_notes: Vec<Vec<usize>> = vec![vec![]; 16 * 128];
-
-        for i in 0..self.events.len() {
-            let event = &self.events[i];
-
-            if let Some(channel) = event.channel()
-                && let Some(key) = event.key()
-            {
-                let idx = (channel as usize) * 128 + (key as usize);
-
-                if event.is_note_on() {
-                    active_notes[idx].push(i);
-                } else if event.is_note_off() && !active_notes[idx].is_empty() {
-                    // FIFO linking
-                    let on_idx = active_notes[idx].remove(0);
-                    self.events[on_idx].set_linked_event(Some(i));
-                    self.events[i].set_linked_event(Some(on_idx));
-                }
-            }
-        }
+        // FIFO linking
+        self.link_notes(VecDeque::pop_front);
     }
 
     /// Link note on/off events using LIFO (last-in-first-out) pairing
@@ -225,27 +287,37 @@ impl MidiTrack {
     /// re-triggers or ornamentation), where FIFO pairing would associate a
     /// note-off with the wrong note-on and produce the wrong duration.
     pub fn link_note_pairs_lifo(&mut self) {
-        self.sort();
+        self.link_notes(VecDeque::pop_back);
+    }
 
-        let mut active_notes: Vec<Vec<usize>> = vec![vec![]; 16 * 128];
+    /// Links each note off to the one of the active notes with the same
+    /// channel and key that `take` returns.
+    fn link_notes(&mut self, take: fn(&mut VecDeque<usize>) -> Option<usize>) {
+        self.sort_if_absolute();
+
+        // Track active notes by (channel, key)
+        let mut active_notes: Vec<VecDeque<usize>> = vec![VecDeque::new(); 16 * 128];
 
         for i in 0..self.events.len() {
-            let event = &self.events[i];
-
-            if let Some(channel) = event.channel()
-                && let Some(key) = event.key()
-            {
-                let idx = (channel as usize) * 128 + (key as usize);
-
-                if event.is_note_on() {
-                    active_notes[idx].push(i);
-                } else if event.is_note_off()
-                    && let Some(on_idx) = active_notes[idx].pop()
-                {
-                    self.events[on_idx].set_linked_event(Some(i));
-                    self.events[i].set_linked_event(Some(on_idx));
-                }
+            let event = &mut self.events[i];
+            let (Some(channel), Some(key)) = (event.channel(), event.key()) else {
+                continue;
+            };
+            event.unlink_event();
+            let index = (channel as usize & 0x0F) * 128 + (key as usize & 0x7F);
+            if event.is_note_on() {
+                active_notes[index].push_back(i);
+            } else if let Some(on) = take(&mut active_notes[index]) {
+                self.events[on].set_linked_event(Some(i));
+                self.events[i].set_linked_event(Some(on));
             }
+        }
+    }
+
+    /// Sorts the events, unless they have delta times and so an order already.
+    fn sort_if_absolute(&mut self) {
+        if self.absolute_time {
+            self.sort();
         }
     }
 
@@ -256,7 +328,7 @@ impl MidiTrack {
     pub fn link_controller_pairs(&mut self) {
         const PEDAL_CONTROLLERS: [u8; 10] = [64, 65, 66, 67, 68, 69, 80, 81, 82, 83];
 
-        self.sort();
+        self.sort_if_absolute();
         let mut pending: std::collections::HashMap<(u8, u8), usize> =
             std::collections::HashMap::new();
 
@@ -454,7 +526,11 @@ impl MidiTrack {
 
     /// Add an end of track marker
     pub fn add_end_of_track(&mut self) {
-        let last_tick = self.last_tick();
+        let last_tick = if self.absolute_time {
+            self.last_tick()
+        } else {
+            0
+        };
         self.add_event(MidiEvent::new(
             last_tick,
             MidiMessage::Meta(MetaEvent::EndOfTrack),
@@ -463,10 +539,7 @@ impl MidiTrack {
 
     /// Ensure the track has an end of track marker
     pub fn ensure_end_of_track(&mut self) {
-        let has_eot = self
-            .events
-            .iter()
-            .any(|e| matches!(e.message(), MidiMessage::Meta(MetaEvent::EndOfTrack)));
+        let has_eot = self.events.iter().any(is_end_of_track);
 
         if !has_eot {
             self.add_end_of_track();
@@ -500,7 +573,7 @@ impl MidiTrack {
     /// Extract track to a specific channel (creates new track with only that channel)
     pub fn extract_channel(&self, channel: u8) -> MidiTrack {
         let mut track = MidiTrack::new();
-        for event in &self.events {
+        for (tick, event) in self.absolute_events() {
             // Include meta events and events for this channel
             if event.is_meta() || event.channel() == Some(channel) {
                 // linked_event indices refer to positions in *this* track's
@@ -509,6 +582,7 @@ impl MidiTrack {
                 // indexed vector, so clear them here. Call `link_note_events()`
                 // on the result if linked note durations are needed.
                 let mut event = event.clone();
+                event.set_tick(tick);
                 event.unlink_event();
                 track.add_event(event);
             }
@@ -517,18 +591,25 @@ impl MidiTrack {
         track
     }
 
-    /// Merge another track into this one. As with `extract_channel`, the
+    /// Merge another track into this one, which gets absolute times. As with `extract_channel`, the
     /// merged-in events' `linked_event` indices are cleared since they would
     /// otherwise point at the wrong events in the combined vector; call
     /// `link_note_events()` afterward if linked durations are needed.
     pub fn merge(&mut self, other: &MidiTrack) {
-        for event in &other.events {
+        self.make_absolute_times();
+        for (tick, event) in other.absolute_events() {
             let mut event = event.clone();
+            event.set_tick(tick);
             event.unlink_event();
             self.add_event(event);
         }
         self.sorted = false;
     }
+}
+
+/// Whether this is an end of track marker
+fn is_end_of_track(event: &MidiEvent) -> bool {
+    matches!(event.message(), MidiMessage::Meta(MetaEvent::EndOfTrack))
 }
 
 impl fmt::Display for MidiTrack {
@@ -761,5 +842,51 @@ mod tests {
 
         let tempo_events: Vec<_> = track.tempo_events().collect();
         assert_eq!(tempo_events.len(), 1);
+    }
+
+    #[test]
+    fn test_links_stay_with_their_events() {
+        let durations = |track: &MidiTrack| -> Vec<_> {
+            track
+                .note_events()
+                .map(|event| (event.key().unwrap(), event.tick_duration(track.events())))
+                .collect()
+        };
+        let mut track = MidiTrack::new();
+        track.add_note(0, 960, 0, 60, 100);
+        track.add_note(240, 240, 0, 61, 100);
+        track.sort();
+        assert_eq!(durations(&track), [(60, Some(960)), (61, Some(240))]);
+        track.insert_event(1, MidiEvent::control_change(0, 0, 1, 1));
+        assert_eq!(durations(&track), [(60, Some(960)), (61, Some(240))]);
+        track.remove_event(0);
+        assert_eq!(durations(&track), [(61, Some(240))]);
+        assert!(!track.events().last().unwrap().is_linked());
+    }
+
+    #[test]
+    fn test_last_tick_of_unsorted_and_delta_tracks() {
+        let mut track = MidiTrack::new();
+        track.add_note(0, 960, 0, 60, 100);
+        track.add_note(0, 240, 0, 61, 100);
+        assert_eq!(track.last_tick(), 960);
+        track.make_delta_times();
+        assert_eq!(track.last_tick(), 960);
+        track.add_end_of_track();
+        assert_eq!(track.last_tick(), 960);
+    }
+
+    #[test]
+    fn test_merge_of_delta_tracks() {
+        let mut a = MidiTrack::new();
+        a.add_note(100, 100, 0, 60, 100);
+        let mut b = MidiTrack::new();
+        b.add_note(300, 100, 0, 61, 100);
+        a.make_delta_times();
+        b.make_delta_times();
+        a.merge(&b);
+        a.sort();
+        let ticks: Vec<_> = a.events().iter().map(MidiEvent::tick).collect();
+        assert_eq!(ticks, [100, 200, 300, 400]);
     }
 }

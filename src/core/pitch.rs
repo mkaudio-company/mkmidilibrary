@@ -333,47 +333,42 @@ impl Pitch {
         (accidental, alter)
     }
 
-    /// The octave `new_step` would land in when moving one letter name up
-    /// (`is_next = true`) or down (`is_next = false`) from this pitch's own
-    /// step, accounting for the B/C octave boundary.
-    fn octave_for_step_change(&self, is_next: bool) -> Option<i8> {
-        self.octave.map(|oct| {
-            if is_next && self.step == Step::B {
-                oct + 1
-            } else if !is_next && self.step == Step::C {
-                oct - 1
-            } else {
-                oct
-            }
-        })
+    /// Respell this pitch using the next letter name up (`is_next = true`) or
+    /// down, accounting for the B/C octave boundary. A spelling that needs more
+    /// than three sharps or flats can't be written, so the pitch stays as it is.
+    fn respell_adjacent(&self, is_next: bool) -> Pitch {
+        let (step, octave_change) = match (is_next, self.step) {
+            (true, Step::B) => (Step::C, 1),
+            (false, Step::C) => (Step::B, -1),
+            (true, step) => (step.next(), 0),
+            (false, step) => (step.prev(), 0),
+        };
+        let (accidental, alter) = self.respell_as(step);
+        if accidental.is_none() && alter != 0 {
+            return self.clone();
+        }
+        Pitch {
+            step,
+            octave: self.octave.map(|octave| octave + octave_change),
+            accidental,
+            microtone: self.microtone,
+            spelling_is_inferred: false,
+        }
     }
 
-    /// Respell this pitch using the next letter name up (e.g. C# -> Dbb),
+    /// Respell this pitch using the next letter name up (e.g. C# -> Db),
     /// regardless of whether that's the simplest respelling — see
-    /// `enharmonic()` for the "pick whichever is simpler" version.
+    /// `enharmonic()` for the "pick whichever is simpler" version. A pitch
+    /// that would need more than three flats (e.g. Cbb) is returned as it is.
     pub fn get_higher_enharmonic(&self) -> Pitch {
-        let new_step = self.step.next();
-        let (accidental, _) = self.respell_as(new_step);
-        Pitch {
-            step: new_step,
-            octave: self.octave_for_step_change(true),
-            accidental,
-            microtone: self.microtone,
-            spelling_is_inferred: false,
-        }
+        self.respell_adjacent(true)
     }
 
-    /// Respell this pitch using the next letter name down (e.g. C# -> B##).
+    /// Respell this pitch using the next letter name down (e.g. C# -> B##). A
+    /// pitch that would need more than three sharps (e.g. B##) is returned as
+    /// it is.
     pub fn get_lower_enharmonic(&self) -> Pitch {
-        let new_step = self.step.prev();
-        let (accidental, _) = self.respell_as(new_step);
-        Pitch {
-            step: new_step,
-            octave: self.octave_for_step_change(false),
-            accidental,
-            microtone: self.microtone,
-            spelling_is_inferred: false,
-        }
+        self.respell_adjacent(false)
     }
 
     /// Get an enharmonic equivalent: whichever of the adjacent-letter
@@ -401,6 +396,8 @@ impl Pitch {
     /// and are not included.
     pub fn get_all_common_enharmonics(&self, alter_limit: i32) -> Vec<Pitch> {
         let mut results = Vec::new();
+        // No accidental alters by more.
+        let alter_limit = alter_limit.min(3);
 
         let (_, alter_next) = self.respell_as(self.step.next());
         if alter_next.abs() <= alter_limit {
@@ -1050,5 +1047,17 @@ mod tests {
         assert!(c4 < d4);
         assert!(d4 < c5);
         assert!(c4 < c5);
+    }
+
+    #[test]
+    fn test_enharmonics_keep_the_sound() {
+        for name in ["C4", "C#4", "Cbb4", "Cb4", "B##3", "B#3", "E##4", "Fbb4"] {
+            let pitch = Pitch::new(name).unwrap();
+            for other in [pitch.get_higher_enharmonic(), pitch.get_lower_enharmonic()] {
+                assert_eq!(other.midi(), pitch.midi(), "{name}");
+            }
+        }
+        let higher = Pitch::new("C#4").unwrap().get_higher_enharmonic();
+        assert_eq!(higher.name_with_octave(), "Db4");
     }
 }

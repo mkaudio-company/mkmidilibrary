@@ -70,10 +70,7 @@ impl Scale {
         (0..7)
             .map(|i| {
                 let letter = Step::from_index(tonic_step_index + i);
-                let target_pc = (tonic_pc + intervals[i as usize]).rem_euclid(12);
-                let natural_pc = letter.pitch_class() as i32;
-                let alter = shortest_alter(natural_pc, target_pc);
-                Pitch::from_parts(letter, None, accidental_from_alter(alter))
+                spell(letter, tonic_pc + intervals[i as usize])
             })
             .collect()
     }
@@ -95,6 +92,12 @@ impl Scale {
             .position(|p| p.step() == pitch.step() && p.accidental() == pitch.accidental())
             .map(|i| i as u8 + 1)
     }
+}
+
+/// Pitch with the given letter name and pitch class (of any octave)
+pub(super) fn spell(step: Step, pitch_class: i32) -> Pitch {
+    let alter = shortest_alter(step.pitch_class() as i32, pitch_class);
+    Pitch::from_parts(step, None, accidental_from_alter(alter))
 }
 
 /// Signed semitone alteration (in -6..=6) needed to go from `natural_pc` to

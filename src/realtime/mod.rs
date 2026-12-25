@@ -8,20 +8,21 @@
 //! - Linux: ALSA
 //! - Windows: Windows Multimedia API
 
+mod incoming;
 mod input;
 mod output;
 mod port;
 
-#[cfg(target_os = "macos")]
-mod coremidi_impl;
+#[cfg_attr(target_os = "macos", path = "coremidi_impl.rs")]
+#[cfg_attr(target_os = "linux", path = "alsa_impl.rs")]
+#[cfg_attr(target_os = "windows", path = "winmm_impl.rs")]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    path = "unsupported_impl.rs"
+)]
+mod platform;
 
-#[cfg(target_os = "linux")]
-mod alsa_impl;
-
-#[cfg(target_os = "windows")]
-mod winmm_impl;
-
-pub use input::MidiInput;
+pub use input::{MidiInput, TimestampedMessage};
 pub use output::MidiOutput;
 pub use port::{Api, MidiPort};
 
