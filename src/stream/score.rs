@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use crate::core::{Chord, Duration, Fraction, Interval, Pitch, Rest};
+use crate::core::{Chord, Duration, Fraction, Interval, Note, Pitch, Rest, Tie, TieType};
 use crate::notation::{KeySignature, Tempo, TimeSignature};
 
 use super::base::MusicElement;
@@ -277,30 +277,58 @@ impl Score {
     /// pitches sounding across *all* parts at that instant (from `Note`s
     /// and `Chord`s; `Rest`s contribute nothing) are combined into one
     /// `Chord` covering that interval (or a `Rest`, if nothing is
-    /// sounding). Mirrors a scoped subset of music21's `Stream.chordify`:
-    /// the result is a single measure spanning the whole piece (this
-    /// doesn't yet re-split the result at the original measure/barline
-    /// boundaries), and it takes its time signature from the first part's
-    /// first measure, if any.
+    /// sounding). Mirrors music21's `Stream.chordify`: the result has the
+    /// measures of the part with the most measures, with the time and key
+    /// signatures of that part (or of another part, where it has none).
+    /// Pitches that sound on from one chord to the next are tied, and a
+    /// pitch that several parts play is there once. Chords go from the
+    /// lowest pitch to the highest.
     pub fn chordify(&self) -> Part {
-        let combined: Vec<(Fraction, MusicElement)> =
-            self.parts.iter().flat_map(|p| p.flatten()).collect();
-        let time_signature = self
-            .parts
-            .first()
-            .and_then(|p| p.measures().first())
-            .and_then(|m| m.time_signature())
-            .copied();
-
         let mut result = Part::with_name("Chordified");
-        result.add_measure(chordal_reduction_measure(&combined, 1, time_signature));
+        // The first of the longest parts gives the barlines.
+        let Some(reference) = self
+            .parts
+            .iter()
+            .rev()
+            .max_by_key(|part| part.num_measures())
+        else {
+            return result;
+        };
+        let bars = reference.measure_offset_map();
+
+        let mut sounding = Vec::new();
+        for (offset, element) in self.parts.iter().flat_map(|part| part.flatten()) {
+            Sounding::add(offset, &element, &mut sounding);
+        }
+        let barlines: Vec<Fraction> = bars.iter().map(|&(offset, _)| offset).collect();
+        let mut slices = chordal_slices(sounding, &barlines).into_iter().peekable();
+
+        for (i, &(start, number)) in bars.iter().enumerate() {
+            let mut measure = Measure::new(number);
+            let mut sources = std::iter::once(reference)
+                .chain(&self.parts)
+                .filter_map(|part| part.measure(i));
+            if let Some(ts) = sources.clone().find_map(|m| m.time_signature()) {
+                measure.set_time_signature(*ts);
+            }
+            if let Some(ks) = sources.find_map(|m| m.key_signature()) {
+                measure.set_key_signature(*ks);
+            }
+            // The last measure takes everything that is left.
+            let end = barlines.get(i + 1);
+            while let Some((offset, element)) =
+                slices.next_if(|(offset, _)| end.is_none_or(|end| offset < end))
+            {
+                measure.insert(offset - start, element);
+            }
+            result.add_measure(measure);
+        }
         result
     }
 
     /// Combine a set of parts' simultaneous content into a single `Part`,
-    /// like `chordify`, but preserving measure-by-measure structure
-    /// instead of collapsing the whole piece into one giant measure:
-    /// output measure `i` is built only from input measure `i` of each
+    /// like `chordify`, but strictly measure by measure, for parts whose
+    /// measures differ in length: output measure `i` is built only from input measure `i` of each
     /// given part (so all parts must share the same number of measures —
     /// pad with `Part::ensure_measures` first if they don't), using
     /// within-measure (not absolute) offsets for the boundary-slicing.
@@ -310,78 +338,139 @@ impl Score {
         let mut result = Part::with_name("Imploded");
 
         for mi in 0..num_measures {
-            let combined: Vec<(Fraction, MusicElement)> = parts
-                .iter()
-                .filter_map(|p| p.measure(mi))
-                .flat_map(|m| m.elements().iter().cloned())
-                .collect();
-            let time_signature = parts
-                .first()
-                .and_then(|p| p.measure(mi))
-                .and_then(|m| m.time_signature())
-                .copied();
+            let mut sounding = Vec::new();
+            let measures = parts.iter().filter_map(|p| p.measure(mi));
+            for (offset, element) in measures.clone().flat_map(|m| m.elements()) {
+                Sounding::add(*offset, element, &mut sounding);
+            }
 
-            result.add_measure(chordal_reduction_measure(
-                &combined,
-                mi as u32 + 1,
-                time_signature,
-            ));
+            let mut measure = Measure::new(mi as u32 + 1);
+            if let Some(ts) = measures.clone().find_map(|m| m.time_signature()) {
+                measure.set_time_signature(*ts);
+            }
+            if let Some(ks) = measures.clone().find_map(|m| m.key_signature()) {
+                measure.set_key_signature(*ks);
+            }
+            for (offset, element) in chordal_slices(sounding, &[Fraction::new(0, 1)]) {
+                measure.insert(offset, element);
+            }
+            result.add_measure(measure);
         }
 
         result
     }
 }
 
-/// Shared slicing logic for `chordify`/`implode`: slice `combined`
-/// (offset-tagged elements, all drawn from the same "local" offset
-/// space) at every point where any element starts or ends, and build a
-/// single `Measure` numbered `measure_number` where each slice becomes a
-/// `Chord` of every pitch sounding across `combined` during that slice
-/// (or a `Rest`, if nothing is sounding).
-fn chordal_reduction_measure(
-    combined: &[(Fraction, MusicElement)],
-    measure_number: u32,
-    time_signature: Option<TimeSignature>,
-) -> Measure {
-    let mut boundaries: Vec<Fraction> = Vec::new();
-    for (offset, element) in combined {
-        boundaries.push(*offset);
-        boundaries.push(*offset + element.quarter_length());
+/// The pitches of a note, chord or rest, and when they sound
+struct Sounding {
+    start: Fraction,
+    end: Fraction,
+    /// Each pitch, whether it is tied to a note before and to one after
+    pitches: Vec<(Pitch, bool, bool)>,
+}
+
+impl Sounding {
+    /// Add `element` at `offset` to `list`, unless it takes no time
+    fn add(offset: Fraction, element: &MusicElement, list: &mut Vec<Sounding>) {
+        let end = offset + element.quarter_length();
+        if end <= offset {
+            return;
+        }
+        let notes = match element {
+            MusicElement::Note(note) => std::slice::from_ref(note),
+            MusicElement::Chord(chord) => chord.notes(),
+            MusicElement::Rest(_) => &[],
+        };
+        let pitches = notes
+            .iter()
+            .map(|note| {
+                let tie = note.tie().map(|tie| tie.type_);
+                (
+                    note.pitch().clone(),
+                    matches!(tie, Some(TieType::Stop | TieType::Continue)),
+                    matches!(tie, Some(TieType::Start | TieType::Continue)),
+                )
+            })
+            .collect();
+        list.push(Sounding {
+            start: offset,
+            end,
+            pitches,
+        });
     }
-    boundaries.sort();
+}
+
+/// Shared slicing logic for `chordify`/`implode`: slice `sounding` at every
+/// point where anything starts or ends, and at those of the `barlines` that
+/// come before the last end. Each slice becomes a `Chord` of every pitch
+/// sounding during it (or a `Rest`, if nothing is).
+fn chordal_slices(
+    mut sounding: Vec<Sounding>,
+    barlines: &[Fraction],
+) -> Vec<(Fraction, MusicElement)> {
+    let Some(last) = sounding.iter().map(|s| s.end).max() else {
+        return Vec::new();
+    };
+    let mut boundaries: Vec<Fraction> = sounding.iter().flat_map(|s| [s.start, s.end]).collect();
+    boundaries.extend(barlines.iter().filter(|&&barline| barline < last));
+    boundaries.sort_unstable();
     boundaries.dedup();
 
-    let mut measure = Measure::new(measure_number);
-    if let Some(ts) = time_signature {
-        measure.set_time_signature(ts);
-    }
+    sounding.sort_by_key(|s| s.start);
+    let mut upcoming = sounding.into_iter().peekable();
+    let mut active: Vec<Sounding> = Vec::new();
+    let mut slices = Vec::with_capacity(boundaries.len() - 1);
 
     for window in boundaries.windows(2) {
         let (start, end) = (window[0], window[1]);
-        let mut pitches: Vec<Pitch> = Vec::new();
-        for (offset, element) in combined {
-            let elem_end = *offset + element.quarter_length();
-            if *offset <= start && elem_end >= end {
-                match element {
-                    MusicElement::Note(n) => pitches.push(n.pitch().clone()),
-                    MusicElement::Chord(c) => pitches.extend(c.pitches().into_iter().cloned()),
-                    MusicElement::Rest(_) => {}
+        active.retain(|s| s.end > start);
+        while let Some(next) = upcoming.next_if(|s| s.start <= start) {
+            active.push(next);
+        }
+
+        let mut pitches: Vec<(Pitch, bool, bool)> = Vec::new();
+        for source in &active {
+            for (pitch, before, after) in &source.pitches {
+                let before = *before || source.start < start;
+                let after = *after || source.end > end;
+                let same = pitches
+                    .iter_mut()
+                    .find(|(p, ..)| p.midi() == pitch.midi() && p.name() == pitch.name());
+                match same {
+                    Some(same) => {
+                        same.1 |= before;
+                        same.2 |= after;
+                    }
+                    None => pitches.push((pitch.clone(), before, after)),
                 }
             }
         }
 
+        pitches.sort_by_key(|(pitch, ..)| pitch.midi());
+
         let duration = Duration::from_quarter_length(end - start);
-        if pitches.is_empty() {
-            measure.insert(start, MusicElement::Rest(Rest::new(duration)));
+        let element = if pitches.is_empty() {
+            MusicElement::Rest(Rest::new(duration))
         } else {
-            measure.insert(
-                start,
-                MusicElement::Chord(Chord::from_pitches(pitches, duration)),
-            );
-        }
+            let notes = pitches
+                .into_iter()
+                .map(|(pitch, before, after)| {
+                    let mut note = Note::new(pitch, duration.clone());
+                    note.set_tie(match (before, after) {
+                        (false, false) => None,
+                        (false, true) => Some(Tie::start()),
+                        (true, true) => Some(Tie::new(TieType::Continue)),
+                        (true, false) => Some(Tie::stop()),
+                    });
+                    note
+                })
+                .collect();
+            MusicElement::Chord(Chord::new(notes, duration))
+        };
+        slices.push((start, element));
     }
 
-    measure
+    slices
 }
 
 impl fmt::Display for Score {
@@ -531,7 +620,101 @@ mod tests {
     }
 
     #[test]
-    fn test_implode_preserves_measure_structure_unlike_chordify() {
+    fn test_chordify_keeps_measures_and_ties_across_them() {
+        let pitch = |s: &str| s.parse::<Pitch>().unwrap();
+        // The bass holds G over both measures; the melody plays C, D, then
+        // the same G as the bass.
+        let mut melody = Part::new();
+        let mut first = Measure::new(5);
+        first.set_time_signature(TimeSignature::new(2, 4));
+        first.set_key_signature(KeySignature::from_sharps(1));
+        let mut second = Measure::new(6);
+        for (measure, offset, name) in [(1, 0, "C4"), (1, 1, "D4"), (2, 0, "G3")] {
+            let measure = if measure == 1 {
+                &mut first
+            } else {
+                &mut second
+            };
+            measure.insert(
+                Fraction::from(offset),
+                MusicElement::Note(Note::quarter(pitch(name))),
+            );
+        }
+        melody.add_measure(first);
+        melody.add_measure(second);
+
+        let mut bass = Part::new();
+        for (number, tie) in [(1, Tie::start()), (2, Tie::stop())] {
+            let mut measure = Measure::new(number);
+            measure.set_time_signature(TimeSignature::new(2, 4));
+            let mut note = Note::half(pitch("G3"));
+            note.set_tie(Some(tie));
+            measure.insert(Fraction::from(0), MusicElement::Note(note));
+            bass.add_measure(measure);
+        }
+
+        let mut score = Score::new();
+        score.add_part(melody);
+        score.add_part(bass);
+        let part = score.chordify();
+
+        assert_eq!(part.num_measures(), 2);
+        let first = part.measure(0).unwrap();
+        assert_eq!(first.number(), 5);
+        assert_eq!(first.time_signature(), Some(&TimeSignature::new(2, 4)));
+        assert_eq!(first.key_signature(), Some(&KeySignature::from_sharps(1)));
+
+        let mut result = Vec::new();
+        for measure in part.measures() {
+            for (offset, element) in measure.elements() {
+                let notes: Vec<_> = element
+                    .as_chord()
+                    .unwrap()
+                    .notes()
+                    .iter()
+                    .map(|n| (n.pitch().name(), n.tie().map(|tie| tie.type_)))
+                    .collect();
+                result.push((*offset, notes));
+            }
+        }
+        let g = |tie| ("G".to_string(), Some(tie));
+        let note = |name: &str| (name.to_string(), None);
+        assert_eq!(
+            result,
+            [
+                (Fraction::from(0), vec![g(TieType::Start), note("C")]),
+                (Fraction::from(1), vec![g(TieType::Continue), note("D")]),
+                (Fraction::from(0), vec![g(TieType::Continue)]),
+                (Fraction::from(1), vec![g(TieType::Stop)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_chordify_splits_a_gap_at_the_barline() {
+        let note = || MusicElement::Note(Note::quarter("C4".parse().unwrap()));
+        let mut part = Part::new();
+        for number in 1..=2 {
+            let mut measure = Measure::new(number);
+            measure.insert(Fraction::from(1), note());
+            part.add_measure(measure);
+        }
+        let mut score = Score::new();
+        score.add_part(part);
+
+        let part = score.chordify();
+        let offsets = |i: usize| -> Vec<(Fraction, bool)> {
+            let elements = part.measure(i).unwrap().elements();
+            elements.iter().map(|(o, e)| (*o, e.is_rest())).collect()
+        };
+        let at = |offset: i64, rest| (Fraction::from(offset), rest);
+        assert_eq!(offsets(0), [at(0, true), at(1, false), at(2, true)]);
+        assert_eq!(offsets(1), [at(0, true), at(1, false)]);
+        assert_eq!(Score::new().chordify().num_measures(), 0);
+    }
+
+    #[test]
+    fn test_implode_preserves_measure_structure() {
         use crate::core::{Note, Pitch, Step};
         use crate::stream::MusicElement;
 
@@ -567,7 +750,6 @@ mod tests {
 
         let imploded = Score::implode(&[&part1, &part2]);
 
-        // Unlike chordify (one giant measure), implode keeps 2 measures.
         assert_eq!(imploded.num_measures(), 2);
 
         let m1_chord = imploded.measure(0).unwrap().elements()[0]

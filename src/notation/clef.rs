@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::core::Pitch;
+use crate::core::{Pitch, Step};
 
 /// Clef sign
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -197,23 +197,41 @@ impl Clef {
         Some(Clef::new(sign, line))
     }
 
-    /// A simple treble-or-bass clef recommendation for a set of pitches,
-    /// based on their average pitch relative to middle C. Mirrors (a
-    /// simplified form of) music21's `bestClef`, which more fully weighs
-    /// how many notes would need ledger lines under each clef choice
-    /// (including alto as a third option); this only chooses between
-    /// treble and bass.
+    /// The better of treble and bass clef for a set of pitches: the one
+    /// under which they need fewer ledger lines. See `best_clef_among` for
+    /// other clefs.
     pub fn best_clef_for_pitches(pitches: &[Pitch]) -> Clef {
-        if pitches.is_empty() {
-            return Clef::treble();
-        }
-        let average: f64 =
-            pitches.iter().map(|p| p.midi() as f64).sum::<f64>() / pitches.len() as f64;
-        if average >= 60.0 {
-            Clef::treble()
-        } else {
-            Clef::bass()
-        }
+        Self::best_clef_among(pitches, &[Clef::treble(), Clef::bass()]).unwrap_or_else(Clef::treble)
+    }
+
+    /// The clef of `candidates` under which `pitches` need the fewest ledger
+    /// lines in all, or the first of several such clefs. `None` if there are
+    /// no candidates.
+    pub fn best_clef_among(pitches: &[Pitch], candidates: &[Clef]) -> Option<Clef> {
+        candidates
+            .iter()
+            .min_by_key(|clef| -> u32 { pitches.iter().map(|p| clef.ledger_lines(p)).sum() })
+            .cloned()
+    }
+
+    /// The number of ledger lines that a pitch needs under this clef. None
+    /// for clefs that do not stand for a pitch, such as percussion.
+    pub fn ledger_lines(&self, pitch: &Pitch) -> u32 {
+        // The lines of the staff have the positions 4 (bottom) to 12 (top).
+        let steps = |step: Step, octave: i32| octave * 7 + step as i32;
+        let (step, octave) = match self.sign {
+            ClefSign::F => (Step::F, 3),
+            ClefSign::C => (Step::C, 4),
+            ClefSign::G => (Step::G, 4),
+            _ => return 0,
+        };
+        let reference = steps(step, octave + i32::from(self.octave_change));
+        let position = 4
+            + (i32::from(self.line) - 1) * 2
+            + steps(pitch.step(), i32::from(pitch.implicit_octave()))
+            - reference;
+        let beyond = (4 - position).max(position - 12).max(0);
+        beyond as u32 / 2
     }
 
     /// A stem-direction recommendation for a set of pitches notated on
@@ -490,5 +508,31 @@ mod tests {
         assert_eq!(Clef::sub_bass().name(), "sub-bass");
         assert_eq!(Clef::no_clef().name(), "none");
         assert_eq!(Clef::jianpu().name(), "jianpu");
+    }
+
+    #[test]
+    fn test_ledger_lines_and_best_clef() {
+        let pitch = |name: &str| name.parse::<Pitch>().unwrap();
+        for (name, treble, bass, alto) in [
+            ("C4", 1, 1, 0),
+            ("D4", 0, 1, 0),
+            ("B3", 1, 0, 0),
+            ("A5", 1, 7, 4),
+            ("E2", 7, 1, 4),
+        ] {
+            assert_eq!(Clef::treble().ledger_lines(&pitch(name)), treble, "{name}");
+            assert_eq!(Clef::bass().ledger_lines(&pitch(name)), bass, "{name}");
+            assert_eq!(Clef::alto().ledger_lines(&pitch(name)), alto, "{name}");
+        }
+
+        // The average is above middle C, but the low notes need more lines.
+        let pitches = ["C2", "E2", "E4", "G4", "G5"].map(pitch);
+        assert_eq!(Clef::best_clef_for_pitches(&pitches), Clef::bass());
+        assert_eq!(Clef::best_clef_for_pitches(&[pitch("C4")]), Clef::treble());
+
+        let viola = ["F3", "C4", "E4"].map(pitch);
+        let clefs = [Clef::treble(), Clef::alto(), Clef::bass()];
+        assert_eq!(Clef::best_clef_among(&viola, &clefs), Some(Clef::alto()));
+        assert_eq!(Clef::best_clef_among(&viola, &[]), None);
     }
 }

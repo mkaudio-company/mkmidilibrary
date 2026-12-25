@@ -503,9 +503,8 @@ impl Chord {
     }
 
     /// The Forte set-class label (e.g. "3-11" for a major/minor triad,
-    /// "4-Z29" for one of the all-interval tetrachords), if this chord's
-    /// prime form matches a known trichord or tetrachord (see
-    /// `chord_tables` — pentachords and larger aren't covered).
+    /// "4-Z29" for one of the all-interval tetrachords). `None` for chords
+    /// of fewer than 3 or more than 9 different pitch classes.
     pub fn forte_class(&self) -> Option<String> {
         let pf = self.prime_form();
         super::chord_tables::forte_class_for_prime_form(&pf).map(|(name, _)| name.to_string())
@@ -520,23 +519,33 @@ impl Chord {
         digits.parse().ok()
     }
 
-    /// The Tn-form Forte class label. This crate's `prime_form` doesn't
-    /// track whether the normal order or its inversion was chosen to reach
-    /// it, so — unlike music21, which distinguishes the Tn and TnI forms —
-    /// this is currently an alias of `forte_class`.
+    /// The Forte class label that tells a set from its inversion: "3-11A"
+    /// for a minor triad (the prime form) and "3-11B" for a major triad (its
+    /// inversion). Sets that are their own inversion have no letter.
     pub fn forte_class_tn(&self) -> Option<String> {
-        self.forte_class()
+        let class = self.forte_class()?;
+        let pcs = self.ordered_pitch_classes();
+        let inverted: Vec<u8> = pcs.iter().map(|pc| (12 - pc) % 12).collect();
+        let normal = self.normal_order_pcs();
+        Some(
+            if normal == crate::analysis::ChordAnalyzer::normal_order(&inverted) {
+                class
+            } else if normal == self.prime_form() {
+                class + "A"
+            } else {
+                class + "B"
+            },
+        )
     }
 
-    /// The TnI-form Forte class label (see `forte_class_tn`'s note on this
-    /// crate's simplified single-representative model).
+    /// The Forte class label that a set shares with its inversion, the same
+    /// as `forte_class`.
     pub fn forte_class_tn_i(&self) -> Option<String> {
         self.forte_class()
     }
 
     /// Whether this chord's Forte set-class has a Z-relation partner (a
-    /// different prime form sharing the same interval vector). Only
-    /// meaningful for the trichords/tetrachords `forte_class` covers.
+    /// different prime form sharing the same interval vector).
     pub fn has_z_relation(&self) -> bool {
         let pf = self.prime_form();
         super::chord_tables::forte_class_for_prime_form(&pf)
@@ -1061,13 +1070,31 @@ mod tests {
     }
 
     #[test]
-    fn test_chord_forte_class_unsupported_cardinality_is_none() {
-        // A 5-note chord isn't covered by the trichord/tetrachord table.
+    fn test_chord_forte_class_of_large_chords() {
         let chord =
-            Chord::from_pitch_strings(&["C4", "D4", "E4", "F#4", "G#4"], Duration::quarter())
-                .unwrap();
-        assert_eq!(chord.forte_class(), None);
-        assert!(!chord.has_z_relation());
+            |pitches: &[&str]| Chord::from_pitch_strings(pitches, Duration::quarter()).unwrap();
+        let pentatonic = chord(&["C4", "D4", "E4", "G4", "A4"]);
+        assert_eq!(pentatonic.forte_class().as_deref(), Some("5-35"));
+        let major_scale = chord(&["C4", "D4", "E4", "F4", "G4", "A4", "B4"]);
+        assert_eq!(major_scale.forte_class().as_deref(), Some("7-35"));
+        assert_eq!(major_scale.forte_class_number(), Some(35));
+
+        let hexachord = chord(&["C4", "C#4", "D4", "E-4", "E4", "G4"]);
+        assert_eq!(hexachord.forte_class().as_deref(), Some("6-Z36"));
+        assert_eq!(hexachord.get_z_relation().as_deref(), Some("6-Z3"));
+        assert_eq!(chord(&["C4", "D4"]).forte_class(), None);
+    }
+
+    #[test]
+    fn test_chord_forte_class_tells_inversions_apart() {
+        let tn = |pitches: &[&str]| {
+            Chord::from_pitch_strings(pitches, Duration::quarter())
+                .unwrap()
+                .forte_class_tn()
+        };
+        assert_eq!(tn(&["A3", "C4", "E4"]).as_deref(), Some("3-11A"));
+        assert_eq!(tn(&["E4", "G4", "C5"]).as_deref(), Some("3-11B"));
+        assert_eq!(tn(&["C4", "E-4", "G-4"]).as_deref(), Some("3-10"));
     }
 
     #[test]

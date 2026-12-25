@@ -302,32 +302,56 @@ impl TimeSignature {
         start + duration * Fraction::new(scaled_numer, 1_000_000)
     }
 
-    /// A simplified metric-accent weight for `offset` (in quarter
-    /// lengths, reduced modulo the bar duration): `1.0` for the downbeat,
-    /// `0.5` for the start of any other beat, `0.25` for the midpoint of
-    /// a compound beat's three-part subdivision, and `0.125` for any
-    /// other subdivision. This mirrors music21's `beatStrength` only at
-    /// the level of a simplified hierarchy (not a full perceptual/
-    /// metrical accent model).
+    /// The metric accent of `offset` (in quarter lengths, reduced modulo
+    /// the bar duration): `1.0` for the downbeat, and half as much for each
+    /// level of the meter below it. In 4/4 the third beat has `0.5` and the
+    /// second and fourth `0.25`; in the other meters all beats after the
+    /// first have `0.5`. The parts of a beat (three in compound meters, else
+    /// halves or thirds) have half the weight of the beats around them, and
+    /// so on down. Mirrors music21's `beatStrength`.
     pub fn beat_strength(&self, offset: Fraction) -> f64 {
         let normalized = self.normalize_offset(offset);
         let starts = self.beat_offsets();
         let durations = self.beat_sequence();
         let unit = self.beat_duration();
+        let zero = Fraction::new(0, 1);
+        let is_multiple = |value: Fraction, of: Fraction| (value / of).is_integer();
 
-        for (i, (&start, &duration)) in starts.iter().zip(durations.iter()).enumerate() {
-            let end = start + duration;
-            if normalized >= start && normalized < end {
-                if normalized == start {
-                    return if i == 0 { 1.0 } else { 0.5 };
-                }
-                if duration == unit * Fraction::from(3) && normalized - start == unit {
-                    return 0.25;
-                }
-                return 0.125;
-            }
+        let Some(beat) = starts.iter().rposition(|&start| start <= normalized) else {
+            return 1.0;
+        };
+        // The weight of the weakest beats
+        let weight = if starts.len() == 4 { 0.25 } else { 0.5 };
+        let mut rest = normalized - starts[beat];
+        if rest == zero {
+            return match beat {
+                0 => 1.0,
+                2 => 0.5,
+                _ => weight,
+            };
         }
-        1.0
+
+        let mut weight = weight / 2.0;
+        if durations[beat] > unit {
+            if is_multiple(rest, unit) {
+                return weight;
+            }
+            rest -= unit * (rest / unit).floor();
+            weight /= 2.0;
+        }
+        if is_multiple(rest, unit / Fraction::from(3)) {
+            return weight;
+        }
+        // Halves, quarters and so on of the unit
+        let mut length = unit / Fraction::from(2);
+        for _ in 0..6 {
+            if is_multiple(rest, length) {
+                break;
+            }
+            length /= Fraction::from(2);
+            weight /= 2.0;
+        }
+        weight
     }
 
     /// Reduce `offset` into `[0, bar_duration)` (treated as a cyclic
@@ -598,21 +622,30 @@ mod tests {
     fn test_beat_strength_downbeat_and_secondary_beats() {
         let four_four = TimeSignature::common_time();
         assert_eq!(four_four.beat_strength(Fraction::new(0, 1)), 1.0);
-        assert_eq!(four_four.beat_strength(Fraction::new(1, 1)), 0.5);
+        let strengths = |ts: TimeSignature, step: Fraction, count: i64| -> Vec<f64> {
+            (0..count)
+                .map(|i| ts.beat_strength(step * Fraction::from(i)))
+                .collect()
+        };
+        let quarter = Fraction::new(1, 1);
+        assert_eq!(strengths(four_four, quarter, 4), [1.0, 0.25, 0.5, 0.25]);
+        assert_eq!(
+            strengths(TimeSignature::new(3, 4), quarter, 3),
+            [1.0, 0.5, 0.5]
+        );
         assert_eq!(four_four.beat_strength(Fraction::new(1, 2)), 0.125);
+        assert_eq!(four_four.beat_strength(Fraction::new(1, 3)), 0.125);
+        assert_eq!(four_four.beat_strength(Fraction::new(1, 4)), 0.0625);
     }
 
     #[test]
     fn test_beat_strength_compound_meter_subdivision() {
         let six_eight = TimeSignature::six_eight();
         assert_eq!(six_eight.beat_strength(Fraction::new(0, 1)), 1.0);
-        // Second eighth-note unit within the first compound beat (which
-        // spans offsets 0 to 3/2): weaker than the downbeat but stronger
-        // than an arbitrary subdivision.
+        // The second and third eighth notes of the beat
         assert_eq!(six_eight.beat_strength(Fraction::new(1, 2)), 0.25);
-        // Third eighth-note unit within the first beat: an arbitrary
-        // (non-midpoint) subdivision.
-        assert_eq!(six_eight.beat_strength(Fraction::new(1, 1)), 0.125);
+        assert_eq!(six_eight.beat_strength(Fraction::new(1, 1)), 0.25);
+        assert_eq!(six_eight.beat_strength(Fraction::new(1, 4)), 0.125);
         // Start of the second beat (a dotted quarter in, offset 3/2).
         assert_eq!(six_eight.beat_strength(Fraction::new(3, 2)), 0.5);
     }

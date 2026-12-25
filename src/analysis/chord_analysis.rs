@@ -572,68 +572,39 @@ impl ChordAnalyzer {
         pcs
     }
 
-    /// Get normal order of pitch class set
+    /// The set with the pitch classes `pcs` as bits
+    fn pitch_class_bits(pcs: &[u8]) -> u16 {
+        pcs.iter().fold(0, |set, pc| set | 1 << (pc % 12))
+    }
+
+    /// The rotation of a set that starts at 0 and is packed most closely to
+    /// the left. The set with the smallest last pitch class, then the
+    /// smallest last but one and so on, is the smallest number.
+    fn most_compact(set: u16) -> u16 {
+        (0..12)
+            .filter(|start| set >> start & 1 != 0)
+            .map(|start| (set >> start | set << (12 - start)) & 0xFFF)
+            .min()
+            .unwrap_or(0)
+    }
+
+    fn bits_to_pitch_classes(set: u16) -> Vec<u8> {
+        (0..12).filter(|pc| set >> pc & 1 != 0).collect()
+    }
+
+    /// Get normal order of pitch class set, transposed to start at 0. The
+    /// order of `pcs` does not matter.
     pub fn normal_order(pcs: &[u8]) -> Vec<u8> {
-        if pcs.is_empty() {
-            return vec![];
-        }
-
-        let n = pcs.len();
-        let mut best = pcs.to_vec();
-        let mut best_span = 12u8;
-
-        for rotation in 0..n {
-            let mut rotated: Vec<u8> = (0..n).map(|i| pcs[(rotation + i) % n]).collect();
-
-            // Normalize to start from 0
-            let first = rotated[0];
-            for pc in &mut rotated {
-                *pc = (*pc + 12 - first) % 12;
-            }
-
-            let span = *rotated.last().unwrap();
-            if span < best_span {
-                best_span = span;
-                best = rotated;
-            }
-        }
-
-        best
+        Self::bits_to_pitch_classes(Self::most_compact(Self::pitch_class_bits(pcs)))
     }
 
-    /// Get prime form of pitch class set
+    /// Get prime form of pitch class set: the more compact of the normal
+    /// orders of the set and its inversion
     pub fn prime_form(pcs: &[u8]) -> Vec<u8> {
-        let normal = Self::normal_order(pcs);
-
-        // Also check inversion. `normal_order`'s rotation logic only finds
-        // the correct most-compact cyclic rotation when its input is
-        // already ascending (that's how `ordered_pitch_classes` feeds
-        // `pcs` above) — inverting a sorted ascending list does not itself
-        // yield an ascending list, so it must be re-sorted before being
-        // handed to `normal_order`, or the rotations considered don't
-        // correspond to real positions around the pitch-class circle.
-        let mut inverted: Vec<u8> = pcs.iter().map(|&pc| (12 - pc) % 12).collect();
-        inverted.sort_unstable();
-        let inverted_normal = Self::normal_order(&inverted);
-
-        // Return the more compact form
-        if Self::is_more_compact(&normal, &inverted_normal) {
-            normal
-        } else {
-            inverted_normal
-        }
-    }
-
-    fn is_more_compact(a: &[u8], b: &[u8]) -> bool {
-        for (x, y) in a.iter().zip(b.iter()) {
-            if x < y {
-                return true;
-            }
-            if x > y {
-                return false;
-            }
-        }
-        true
+        let inverted: Vec<u8> = pcs.iter().map(|pc| (12 - pc % 12) % 12).collect();
+        let set = Self::most_compact(Self::pitch_class_bits(pcs));
+        let inverted = Self::most_compact(Self::pitch_class_bits(&inverted));
+        Self::bits_to_pitch_classes(set.min(inverted))
     }
 
     /// Get interval vector (count of each interval class).
